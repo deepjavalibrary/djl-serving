@@ -420,7 +420,6 @@ public class InferenceRequestHandler extends HttpRequestHandler {
                             resp.content().writeBytes(buf);
                         }
                         NettyUtils.sendHttpResponse(ctx, resp, true);
-                        recordResponse(output.getCode());
                         return;
                     }
                     if (first) {

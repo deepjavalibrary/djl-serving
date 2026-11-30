@@ -254,7 +254,7 @@ When using dynamic batching, the HTTP response code says which side failed:
 
 | Code | Cause |
 |------|-------|
-| 424 | The request caused the error: a `ValueError`, a custom formatter failure, or a vLLM client error such as `VLLMValidationError` |
+| 424 | The request caused the error: a `ValueError`, `KeyError`, `TypeError`, a custom formatter failure, or a vLLM client error such as `VLLMValidationError` |
 | 500 | Any other failure in the handler or the engine |
 | 507 | The model ran out of memory |
 
