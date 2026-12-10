@@ -191,6 +191,24 @@ log. A symbolic link at the directory, or at one above it, is not followed eithe
 could otherwise point the root at `conf`, `logs` or `deps` and serve those as static files. The
 server home itself may still be reached through a symbolic link.
 
+#### Restricting cross-origin requests to the management API
+
+The management API changes server state: it registers models and workflows (including from a URL),
+scales, updates and unregisters them, and manages adapters. When the management API shares a port
+with the inference API (the default single-port configuration, and how SageMaker runs), a web page
+in a browser that can reach that port could otherwise drive these mutations from another site. The
+following keys restrict that without affecting server-to-server callers (SageMaker, the CLI, SDKs
+and `curl`), which do not send browser origin headers. All of them are `config.properties` keys and
+can be overridden with a `SERVING_` prefixed environment variable.
+
+| Key                                   | Type    | Default           | Description                                                                                                                                                                                                                                                             |
+|---------------------------------------|---------|-------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| management_origin_check               | boolean | `true`            | Reject mutating requests (`POST`, `PUT`, `DELETE`, `PATCH`) to the management API when they carry a cross-origin `Origin` header, an `Origin: null`, or a `Sec-Fetch-Site` of `cross-site` / `same-site`. Requests with neither header, and read-only methods, are unaffected. |
+| management_allowed_origins            | string  | empty             | Comma separated list of extra origins (for example `https://console.example.com`) that are treated as trusted in addition to the request's own origin.                                                                                                                   |
+| management_require_custom_header      | boolean | `false`           | When `true`, also require a custom request header on management mutations and reject those without it. Off by default because server-to-server callers do not send one.                                                                                                  |
+| management_custom_header_name         | string  | `X-DJL-Management` | The header name checked when `management_require_custom_header` is enabled.                                                                                                                                                                                             |
+| management_require_json_content_type  | boolean | `false`           | When `true`, require `Content-Type: application/json` on management mutations. Off by default because the query-string form of the management API sends no body.                                                                                                          |
+
 ### Per model settings
 
 There two type of model settings, `options` and `arguments`. options are used at model loading time,

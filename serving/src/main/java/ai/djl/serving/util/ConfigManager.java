@@ -72,6 +72,13 @@ public final class ConfigManager {
     private static final String CORS_ALLOWED_ORIGIN = "cors_allowed_origin";
     private static final String CORS_ALLOWED_METHODS = "cors_allowed_methods";
     private static final String CORS_ALLOWED_HEADERS = "cors_allowed_headers";
+    private static final String MANAGEMENT_ORIGIN_CHECK = "management_origin_check";
+    private static final String MANAGEMENT_ALLOWED_ORIGINS = "management_allowed_origins";
+    private static final String MANAGEMENT_REQUIRE_CUSTOM_HEADER =
+            "management_require_custom_header";
+    private static final String MANAGEMENT_CUSTOM_HEADER_NAME = "management_custom_header_name";
+    private static final String MANAGEMENT_REQUIRE_JSON_CONTENT_TYPE =
+            "management_require_json_content_type";
     private static final String KEYSTORE = "keystore";
     private static final String KEYSTORE_PASS = "keystore_pass";
     private static final String KEYSTORE_TYPE = "keystore_type";
@@ -375,6 +382,52 @@ public final class ConfigManager {
      */
     public String getCorsAllowedHeaders() {
         return prop.getProperty(CORS_ALLOWED_HEADERS);
+    }
+
+    /**
+     * Returns whether the management API origin check is enabled.
+     *
+     * @return {@code true} if cross-origin mutations to the management API are restricted
+     */
+    public boolean isManagementOriginCheckEnabled() {
+        return Boolean.parseBoolean(prop.getProperty(MANAGEMENT_ORIGIN_CHECK, "true"));
+    }
+
+    /**
+     * Returns the comma separated list of extra origins trusted by the management API.
+     *
+     * @return the trusted origins setting, or {@code null} if none configured
+     */
+    public String getManagementAllowedOrigins() {
+        return prop.getProperty(MANAGEMENT_ALLOWED_ORIGINS);
+    }
+
+    /**
+     * Returns whether a custom header is required on management API mutations.
+     *
+     * @return {@code true} if the custom header is required
+     */
+    public boolean isManagementRequireCustomHeader() {
+        return Boolean.parseBoolean(prop.getProperty(MANAGEMENT_REQUIRE_CUSTOM_HEADER, "false"));
+    }
+
+    /**
+     * Returns the name of the custom header required on management API mutations.
+     *
+     * @return the custom header name
+     */
+    public String getManagementCustomHeaderName() {
+        return prop.getProperty(MANAGEMENT_CUSTOM_HEADER_NAME, "X-DJL-Management");
+    }
+
+    /**
+     * Returns whether {@code application/json} is required on management API mutations.
+     *
+     * @return {@code true} if a JSON content type is required
+     */
+    public boolean isManagementRequireJsonContentType() {
+        return Boolean.parseBoolean(
+                prop.getProperty(MANAGEMENT_REQUIRE_JSON_CONTENT_TYPE, "false"));
     }
 
     /**

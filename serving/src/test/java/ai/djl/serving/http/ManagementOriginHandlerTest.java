@@ -1,0 +1,240 @@
+/*
+ * Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License"). You may not use this file except in compliance
+ * with the License. A copy of the License is located at
+ *
+ * http://aws.amazon.com/apache2.0/
+ *
+ * or in the "license" file accompanying this file. This file is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES
+ * OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions
+ * and limitations under the License.
+ */
+package ai.djl.serving.http;
+
+import ai.djl.serving.ConfigManagerTest;
+import ai.djl.serving.util.ConfigManager;
+
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpMethod;
+import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpVersion;
+import io.netty.util.ReferenceCountUtil;
+
+import org.apache.commons.cli.ParseException;
+import org.testng.Assert;
+import org.testng.annotations.BeforeMethod;
+import org.testng.annotations.Test;
+
+import java.nio.charset.StandardCharsets;
+
+public class ManagementOriginHandlerTest {
+
+    private static final String HOST = "localhost:8080";
+    private static final String FOREIGN_ORIGIN = "http://evil.example.com";
+    private static final String SAME_ORIGIN = "http://localhost:8080";
+
+    @BeforeMethod
+    public void setUp() throws ParseException {
+        ConfigManager.init(ConfigManagerTest.parseArguments(new String[0]));
+    }
+
+    @Test
+    public void testCrossOriginRegisterModelBlocked() {
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=https://evil.example.com/m");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testSecFetchSiteCrossSiteBlocked() {
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=https://evil.example.com/m");
+        req.headers().set("Sec-Fetch-Site", "cross-site");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testCrossOriginRegisterWorkflowBlocked() {
+        FullHttpRequest req = request(HttpMethod.POST, "/workflows?url=https://evil.example.com/w");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testCrossOriginDeleteModelBlocked() {
+        FullHttpRequest req = request(HttpMethod.DELETE, "/models/mymodel");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testCrossOriginScaleModelBlocked() {
+        FullHttpRequest req = request(HttpMethod.PUT, "/models/mymodel?min_worker=1");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testCrossOriginRegisterAdapterBlocked() {
+        FullHttpRequest req = request(HttpMethod.POST, "/models/mymodel/adapters?name=a&src=s");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testOriginNullBlocked() {
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=https://evil.example.com/m");
+        req.headers().set(HttpHeaderNames.ORIGIN, "null");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testServerToServerJsonBodyAllowed() {
+        // SageMaker multi-model endpoint registration: JSON body, no browser headers.
+        FullHttpRequest req =
+                jsonRequest(
+                        HttpMethod.POST,
+                        "/models",
+                        "{\"model_name\":\"m\",\"url\":\"s3://bucket/model\"}");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testServerToServerQueryStringAllowed() {
+        // curl / SDK style, no Origin and no Sec-Fetch-Site header.
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=s3://bucket/model");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testSameOriginRegisterModelAllowed() {
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=s3://bucket/model");
+        req.headers().set(HttpHeaderNames.ORIGIN, SAME_ORIGIN);
+        req.headers().set("Sec-Fetch-Site", "same-origin");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testGetModelsCrossOriginAllowed() {
+        FullHttpRequest req = request(HttpMethod.GET, "/models");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testInferenceCrossOriginAllowed() {
+        FullHttpRequest invocations = request(HttpMethod.POST, "/invocations");
+        invocations.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertAllowed(invocations);
+
+        FullHttpRequest predictions = request(HttpMethod.POST, "/predictions/mymodel");
+        predictions.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertAllowed(predictions);
+
+        FullHttpRequest invoke = request(HttpMethod.POST, "/models/mymodel/invoke");
+        invoke.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertAllowed(invoke);
+    }
+
+    @Test
+    public void testAllowlistedOriginAllowed() throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(),
+                "management_allowed_origins",
+                "https://console.internal.example.com,https://ops.example.com");
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=s3://bucket/model");
+        req.headers().set(HttpHeaderNames.ORIGIN, "https://console.internal.example.com");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testRequireCustomHeaderMissingBlocked() throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_require_custom_header", "true");
+        // No Origin, so the default check passes; the custom header check must still reject.
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=s3://bucket/model");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testRequireCustomHeaderPresentAllowed() throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_require_custom_header", "true");
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=s3://bucket/model");
+        req.headers().set("X-DJL-Management", "1");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testRequireJsonContentTypeRejectsOther() throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_require_json_content_type", "true");
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=s3://bucket/model");
+        req.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/plain");
+        assertBlocked(req, HttpResponseStatus.UNSUPPORTED_MEDIA_TYPE.code());
+    }
+
+    @Test
+    public void testRequireJsonContentTypeAllowsJson() throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_require_json_content_type", "true");
+        FullHttpRequest req =
+                jsonRequest(
+                        HttpMethod.POST,
+                        "/models",
+                        "{\"model_name\":\"m\",\"url\":\"s3://bucket/model\"}");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testCheckDisabledAllowsCrossOrigin() throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_origin_check", "false");
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=https://evil.example.com/m");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertAllowed(req);
+    }
+
+    private static FullHttpRequest request(HttpMethod method, String uri) {
+        FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, uri);
+        req.headers().set(HttpHeaderNames.HOST, HOST);
+        return req;
+    }
+
+    private static FullHttpRequest jsonRequest(HttpMethod method, String uri, String body) {
+        ByteBuf content = Unpooled.copiedBuffer(body, StandardCharsets.UTF_8);
+        FullHttpRequest req =
+                new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, uri, content);
+        req.headers().set(HttpHeaderNames.HOST, HOST);
+        req.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
+        req.headers().set(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
+        return req;
+    }
+
+    private static void assertBlocked(FullHttpRequest req, int expectedCode) {
+        EmbeddedChannel channel = new EmbeddedChannel(new ManagementOriginHandler(false));
+        channel.writeInbound(req);
+        FullHttpResponse resp = channel.readOutbound();
+        Assert.assertNotNull(resp, "Expected a rejection response");
+        Assert.assertEquals(resp.status().code(), expectedCode);
+        Assert.assertNull(channel.readInbound(), "Rejected request must not be forwarded");
+        resp.release();
+        channel.finishAndReleaseAll();
+    }
+
+    private static void assertAllowed(FullHttpRequest req) {
+        EmbeddedChannel channel = new EmbeddedChannel(new ManagementOriginHandler(false));
+        channel.writeInbound(req);
+        Assert.assertNull(channel.readOutbound(), "Expected no rejection response");
+        Object forwarded = channel.readInbound();
+        Assert.assertNotNull(forwarded, "Allowed request must be forwarded downstream");
+        ReferenceCountUtil.release(forwarded);
+        channel.finishAndReleaseAll();
+    }
+}
