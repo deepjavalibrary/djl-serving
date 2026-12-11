@@ -79,6 +79,8 @@ public final class ConfigManager {
     private static final String MANAGEMENT_CUSTOM_HEADER_NAME = "management_custom_header_name";
     private static final String MANAGEMENT_REQUIRE_JSON_CONTENT_TYPE =
             "management_require_json_content_type";
+    private static final String MANAGEMENT_HOST_CHECK = "management_host_check";
+    private static final String MANAGEMENT_ALLOWED_HOSTS = "management_allowed_hosts";
     private static final String KEYSTORE = "keystore";
     private static final String KEYSTORE_PASS = "keystore_pass";
     private static final String KEYSTORE_TYPE = "keystore_type";
@@ -428,6 +430,42 @@ public final class ConfigManager {
     public boolean isManagementRequireJsonContentType() {
         return Boolean.parseBoolean(
                 prop.getProperty(MANAGEMENT_REQUIRE_JSON_CONTENT_TYPE, "false"));
+    }
+
+    /**
+     * Returns whether the management API {@code Host} header check is enabled.
+     *
+     * @return {@code true} if the {@code Host} header of management API requests is restricted
+     */
+    public boolean isManagementHostCheckEnabled() {
+        return Boolean.parseBoolean(prop.getProperty(MANAGEMENT_HOST_CHECK, "true"));
+    }
+
+    /**
+     * Returns the comma separated list of extra host names accepted by the management API.
+     *
+     * @return the accepted host names setting, or {@code null} if none configured
+     */
+    public String getManagementAllowedHosts() {
+        return prop.getProperty(MANAGEMENT_ALLOWED_HOSTS);
+    }
+
+    /**
+     * Returns the configured management address binding.
+     *
+     * @return the management address, defaulting to {@code http://127.0.0.1:8080}
+     */
+    public String getManagementAddress() {
+        return prop.getProperty(MANAGEMENT_ADDRESS, "http://127.0.0.1:8080");
+    }
+
+    /**
+     * Returns the configured inference address binding.
+     *
+     * @return the inference address, defaulting to {@code http://127.0.0.1:8080}
+     */
+    public String getInferenceAddress() {
+        return prop.getProperty(INFERENCE_ADDRESS, "http://127.0.0.1:8080");
     }
 
     /**

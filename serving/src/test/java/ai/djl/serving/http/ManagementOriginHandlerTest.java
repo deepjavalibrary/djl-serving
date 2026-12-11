@@ -201,6 +201,148 @@ public class ManagementOriginHandlerTest {
         assertAllowed(req);
     }
 
+    @Test
+    public void testReboundHostBlocked() {
+        // Same-origin (Origin matches Host) but the host name is attacker controlled: the origin
+        // check passes and the host check must catch it.
+        FullHttpRequest req = requestWithHost(HttpMethod.POST, "/models", "attacker.example:8080");
+        req.headers().set(HttpHeaderNames.ORIGIN, "http://attacker.example:8080");
+        req.headers().set("Sec-Fetch-Site", "same-origin");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testLoopbackAndIpHostsAllowed() {
+        for (String host :
+                new String[] {"localhost:8080", "127.0.0.1:8080", "10.1.2.3:8080", "[::1]:8080"}) {
+            FullHttpRequest req =
+                    requestWithHost(HttpMethod.POST, "/models?url=s3://bucket/model", host);
+            assertAllowed(req);
+        }
+    }
+
+    @Test
+    public void testAllowlistedHostAllowed() throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_allowed_hosts", "myhost.internal");
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.POST, "/models?url=s3://bucket/model", "myhost.internal:8080");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testHostCheckDisabledAllowsForeignHost() throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_host_check", "false");
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.POST, "/models?url=s3://bucket/model", "attacker.example:8080");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testForeignHostOnManagementRouteBlocked() {
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.POST, "/models?url=s3://bucket/model", "attacker.example:8080");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testMissingHostOnManagementRouteBlocked() {
+        FullHttpRequest req =
+                new DefaultFullHttpRequest(
+                        HttpVersion.HTTP_1_1, HttpMethod.POST, "/models?url=s3://bucket/model");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testInferenceForeignHostNotBlocked() {
+        FullHttpRequest invocations =
+                requestWithHost(HttpMethod.POST, "/invocations", "attacker.example:8080");
+        assertAllowed(invocations);
+
+        FullHttpRequest predictions =
+                requestWithHost(HttpMethod.POST, "/predictions/mymodel", "attacker.example:8080");
+        assertAllowed(predictions);
+    }
+
+    @Test
+    public void testMmeRegisterModelWithIpHostAllowed() {
+        // SageMaker in-container caller: JSON body, no browser headers, loopback IP Host.
+        ByteBuf content =
+                Unpooled.copiedBuffer(
+                        "{\"model_name\":\"m\",\"url\":\"s3://bucket/model\"}",
+                        StandardCharsets.UTF_8);
+        FullHttpRequest req =
+                new DefaultFullHttpRequest(
+                        HttpVersion.HTTP_1_1, HttpMethod.POST, "/models", content);
+        req.headers().set(HttpHeaderNames.HOST, "127.0.0.1:8080");
+        req.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
+        req.headers().set(HttpHeaderNames.CONTENT_LENGTH, content.readableBytes());
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testGetModelsForeignHostBlocked() {
+        // A read is allowed by the origin check but still subject to the host check.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/models", "attacker.example:8080");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testConsoleWriteCrossOriginBlocked() {
+        FullHttpRequest req = request(HttpMethod.POST, "/console/api/config");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testConsoleWriteSameOriginAllowed() {
+        FullHttpRequest req = request(HttpMethod.POST, "/console/api/config");
+        req.headers().set(HttpHeaderNames.ORIGIN, SAME_ORIGIN);
+        req.headers().set("Sec-Fetch-Site", "same-origin");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testConsoleRestartGetCrossOriginBlocked() {
+        // restart changes state on GET, so the origin check must apply to it.
+        FullHttpRequest req = request(HttpMethod.GET, "/console/api/restart");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testStaticFileForeignHostAndOriginAllowed() {
+        // A non-protected route (static console assets) is never inspected.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/index.html", "attacker.example");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testLoggingGetCrossOriginBlocked() {
+        // logging reconfigures on GET, so a cross-origin GET must be rejected.
+        FullHttpRequest req = request(HttpMethod.GET, "/server/logging?level=debug");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testLoggingGetNoOriginAllowed() {
+        FullHttpRequest req = request(HttpMethod.GET, "/server/logging?level=debug");
+        assertAllowed(req);
+    }
+
+    private static FullHttpRequest requestWithHost(HttpMethod method, String uri, String host) {
+        FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, uri);
+        req.headers().set(HttpHeaderNames.HOST, host);
+        return req;
+    }
+
     private static FullHttpRequest request(HttpMethod method, String uri) {
         FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, uri);
         req.headers().set(HttpHeaderNames.HOST, HOST);

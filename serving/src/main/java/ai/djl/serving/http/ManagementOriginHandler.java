@@ -24,6 +24,7 @@ import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
+import io.netty.util.NetUtil;
 import io.netty.util.ReferenceCountUtil;
 
 import org.slf4j.Logger;
@@ -37,30 +38,52 @@ import java.util.Locale;
 import java.util.Set;
 
 /**
- * A {@link io.netty.channel.ChannelInboundHandler} that restricts cross-origin requests to the
- * mutating management API.
+ * A {@link io.netty.channel.ChannelInboundHandler} that restricts cross-origin requests and
+ * untrusted {@code Host} headers on the management API.
  *
- * <p>It is inserted ahead of the management request handlers for the {@code MANAGEMENT} and {@code
- * BOTH} connectors. Only mutating methods ({@code POST}, {@code PUT}, {@code DELETE}, {@code
- * PATCH}) on routes served by the management pipeline are inspected; read-only methods, inference
- * routes and any other path pass through untouched. Server-to-server callers that send neither an
- * {@code Origin} nor a {@code Sec-Fetch-Site} header are allowed. The behaviour is controlled by
- * the {@code management_origin_check}, {@code management_allowed_origins}, {@code
- * management_require_custom_header}, {@code management_custom_header_name} and {@code
- * management_require_json_content_type} configuration keys.
+ * <p>It is inserted ahead of the plugin dispatcher ({@link ConfigurableHttpRequestHandler}) and the
+ * management request handlers for the {@code MANAGEMENT} and {@code BOTH} connectors, so it also
+ * covers routes served by plugins such as the management console.
+ *
+ * <p>Two independent checks are applied:
+ *
+ * <ul>
+ *   <li><b>Host check</b> ({@code management_host_check}, default {@code true}): the {@code Host}
+ *       header of every request to a management route or a console API route ({@code
+ *       /console/api/*}) is inspected, regardless of method. Loopback names ({@code localhost}), IP
+ *       literals (IPv4 and bracketed or bare IPv6, any address) and host names listed in {@code
+ *       management_allowed_hosts} are accepted; the host names of the configured {@code
+ *       management_address} and {@code inference_address} are accepted automatically. Any other
+ *       host name, or a missing {@code Host} header, is rejected with {@code 403}. Inference routes
+ *       ({@code /ping}, {@code /invocations}, {@code /predictions/*}, {@code /models/{m}/invoke},
+ *       {@code /v1/chat/completions}, ...) are never inspected.
+ *   <li><b>Origin check</b> ({@code management_origin_check}, default {@code true}): the {@code
+ *       Origin} and {@code Sec-Fetch-Site} headers of state-changing requests are inspected. A
+ *       request is state changing when it uses a mutating method ({@code POST}, {@code PUT}, {@code
+ *       DELETE}, {@code PATCH}) or is one of the known routes that change state on {@code GET}
+ *       ({@code GET /server/logging}, {@code GET /console/api/restart}). Read-only requests pass
+ *       the origin check (they remain subject to the host check). Server-to-server callers that
+ *       send neither an {@code Origin} nor a {@code Sec-Fetch-Site} header are allowed. The extra
+ *       {@code management_allowed_origins}, {@code management_require_custom_header}, {@code
+ *       management_custom_header_name} and {@code management_require_json_content_type} keys
+ *       further constrain state-changing requests.
+ * </ul>
  */
 public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter {
 
     private static final Logger logger = LoggerFactory.getLogger(ManagementOriginHandler.class);
 
     private static final String SEC_FETCH_SITE = "Sec-Fetch-Site";
+    private static final String CONSOLE_API_PREFIX = "/console/api/";
 
     private boolean ssl;
     private boolean originCheckEnabled;
+    private boolean hostCheckEnabled;
     private boolean requireCustomHeader;
     private String customHeaderName;
     private boolean requireJsonContentType;
     private Set<String> allowedOrigins;
+    private Set<String> allowedHosts;
     private ManagementRequestHandler managementHandler;
     private AdapterManagementRequestHandler adapterHandler;
 
@@ -74,10 +97,12 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         this.ssl = ssl;
         ConfigManager config = ConfigManager.getInstance();
         this.originCheckEnabled = config.isManagementOriginCheckEnabled();
+        this.hostCheckEnabled = config.isManagementHostCheckEnabled();
         this.requireCustomHeader = config.isManagementRequireCustomHeader();
         this.customHeaderName = config.getManagementCustomHeaderName();
         this.requireJsonContentType = config.isManagementRequireJsonContentType();
         this.allowedOrigins = parseAllowedOrigins(config.getManagementAllowedOrigins());
+        this.allowedHosts = buildAllowedHosts(config);
         this.managementHandler = new ManagementRequestHandler();
         this.adapterHandler = new AdapterManagementRequestHandler();
     }
@@ -91,12 +116,30 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         }
 
         FullHttpRequest req = (FullHttpRequest) msg;
-        if (!isMutatingMethod(req.method()) || !isManagementRoute(req)) {
+        if (!isProtectedRoute(req)) {
+            // Inference routes, static files and anything else pass through untouched.
             ctx.fireChannelRead(msg);
             return;
         }
 
         HttpHeaders headers = req.headers();
+
+        // The host check guards every method on a protected route: a rebound page can both drive a
+        // state change and read a response, so reads are inspected too.
+        if (hostCheckEnabled && !isAllowedHost(headers.get(HttpHeaderNames.HOST))) {
+            reject(
+                    ctx,
+                    msg,
+                    HttpResponseStatus.FORBIDDEN,
+                    "Request Host header is not accepted by the management API.");
+            return;
+        }
+
+        if (!isStateChanging(req)) {
+            // Read-only request: it has passed the host check and needs no origin inspection.
+            ctx.fireChannelRead(msg);
+            return;
+        }
 
         if (originCheckEnabled) {
             String secFetchSite = headers.get(SEC_FETCH_SITE);
@@ -148,6 +191,10 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         ctx.fireChannelRead(msg);
     }
 
+    private boolean isProtectedRoute(FullHttpRequest req) {
+        return isManagementRoute(req) || isConsoleApiRoute(req);
+    }
+
     private boolean isManagementRoute(FullHttpRequest req) {
         try {
             return managementHandler.acceptInboundMessage(req)
@@ -158,6 +205,30 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
             logger.debug("Failed to match management route for {}", req.uri(), e);
             return true;
         }
+    }
+
+    private static boolean isConsoleApiRoute(FullHttpRequest req) {
+        return path(req.uri()).startsWith(CONSOLE_API_PREFIX);
+    }
+
+    /**
+     * Returns whether the request can change server state and must therefore clear the origin
+     * check.
+     *
+     * <p>Mutating methods always qualify. A small explicit set of routes change state on {@code
+     * GET} and are listed here so a cross-origin page cannot drive them with a simple request:
+     * {@code /server/logging} reconfigures logging from a query parameter and {@code
+     * /console/api/restart} exits the process.
+     */
+    private static boolean isStateChanging(FullHttpRequest req) {
+        if (isMutatingMethod(req.method())) {
+            return true;
+        }
+        if (!HttpMethod.GET.equals(req.method())) {
+            return false;
+        }
+        String path = path(req.uri());
+        return "/server/logging".equals(path) || "/console/api/restart".equals(path);
     }
 
     private boolean isAllowedOrigin(String origin, String host) {
@@ -205,6 +276,61 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         return originHost.equalsIgnoreCase(hostName) && originPort == hostPort;
     }
 
+    /**
+     * Returns whether the supplied {@code Host} header value is accepted.
+     *
+     * <p>Loopback names, IP literals of any address (IPv4 and IPv6, bracketed or bare) and the
+     * configured allow list are accepted. A missing or empty header is rejected: HTTP/1.1 requires
+     * a {@code Host} header and a well-behaved caller always sends one.
+     */
+    private boolean isAllowedHost(String hostHeader) {
+        if (hostHeader == null) {
+            return false;
+        }
+        String value = hostHeader.trim();
+        if (value.isEmpty()) {
+            return false;
+        }
+        String hostName = extractHostName(value);
+        if (hostName == null || hostName.isEmpty()) {
+            return false;
+        }
+        if (NetUtil.isValidIpV4Address(hostName) || NetUtil.isValidIpV6Address(hostName)) {
+            return true;
+        }
+        String lower = hostName.toLowerCase(Locale.ROOT);
+        if ("localhost".equals(lower)) {
+            return true;
+        }
+        return allowedHosts.contains(lower);
+    }
+
+    /**
+     * Extracts the host name from a {@code Host} header value, discarding the port and the brackets
+     * of an IPv6 literal.
+     *
+     * @param host the raw header value
+     * @return the bare host name, or {@code null} if a bracketed literal is malformed
+     */
+    private static String extractHostName(String host) {
+        if (host.startsWith("[")) {
+            int end = host.indexOf(']');
+            if (end < 0) {
+                return null;
+            }
+            return host.substring(1, end);
+        }
+        int colon = host.indexOf(':');
+        if (colon < 0) {
+            return host;
+        }
+        if (host.indexOf(':', colon + 1) >= 0) {
+            // More than one colon and no brackets: a bare IPv6 literal, which cannot carry a port.
+            return host;
+        }
+        return host.substring(0, colon);
+    }
+
     private void reject(
             ChannelHandlerContext ctx, Object msg, HttpResponseStatus status, String message) {
         try {
@@ -223,6 +349,11 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
                 || HttpMethod.PATCH.equals(method);
     }
 
+    private static String path(String uri) {
+        int q = uri.indexOf('?');
+        return q < 0 ? uri : uri.substring(0, q);
+    }
+
     private static Set<String> parseAllowedOrigins(String origins) {
         if (origins == null || origins.isBlank()) {
             return Collections.emptySet();
@@ -235,5 +366,39 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
             }
         }
         return Collections.unmodifiableSet(set);
+    }
+
+    private static Set<String> buildAllowedHosts(ConfigManager config) {
+        Set<String> set = new HashSet<>();
+        String configured = config.getManagementAllowedHosts();
+        if (configured != null && !configured.isBlank()) {
+            for (String host : configured.split(",")) {
+                String trimmed = host.trim();
+                if (!trimmed.isEmpty()) {
+                    set.add(trimmed.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        addAddressHost(set, config.getManagementAddress());
+        addAddressHost(set, config.getInferenceAddress());
+        return Collections.unmodifiableSet(set);
+    }
+
+    private static void addAddressHost(Set<String> set, String address) {
+        if (address == null || address.isBlank()) {
+            return;
+        }
+        try {
+            String host = new URI(address.trim()).getHost();
+            if (host != null && !host.isEmpty()) {
+                // URI.getHost keeps the brackets on an IPv6 literal; strip them for comparison.
+                if (host.startsWith("[") && host.endsWith("]")) {
+                    host = host.substring(1, host.length() - 1);
+                }
+                set.add(host.toLowerCase(Locale.ROOT));
+            }
+        } catch (URISyntaxException e) {
+            logger.debug("Ignoring unparseable server address {}", address, e);
+        }
     }
 }
