@@ -113,11 +113,14 @@ Failed adapters:
 
 ## Engine Scope
 
-Validation only applies to:
-- **Python** engine
-- **MPI** engine
+Secure Mode supports only the **Python** and **MPI** engines. A model that resolves to any other engine (PyTorch, OnnxRuntime, RPC, etc.) is refused with `IllegalConfigurationException`. This applies however the engine is chosen: `engine=` in `serving.properties`, `OPTION_ENGINE`, `SERVING_LOAD_MODELS`, or inference from the model files (for example a `.onnx` file).
 
-Other engines (PyTorch, ONNX, etc.) skip security checks.
+Also refused in Secure Mode:
+- Model arguments set through `ARGS_*` environment variables, which bypass the property allowlist
+- A plugin folder inside an untrusted channel, or one that contains a channel (for example `SERVING_PLUGIN_FOLDER=/opt/ml/model/plugins` or `/opt/ml`)
+- A workflow definition read from an untrusted channel (for example a `workflow.json` in the model directory) or from a remote URL, because a workflow sets engines and options outside the checked properties
+
+The plugin folder and workflow checks run in the model server itself (`ConfigManager`), because plugin jars and workflow definitions are loaded before this plugin checks any model.
 
 ## Usage Examples
 
@@ -192,7 +195,7 @@ The model/adapter will not load, and the error is returned to the caller.
 ### Run Unit Tests
 
 ```bash
-# All secure mode tests (55 tests)
+# All secure mode tests (76 tests)
 ./gradlew :plugins:secure-mode:test
 
 # Adapter security tests only (18 tests)
@@ -204,12 +207,12 @@ The model/adapter will not load, and the error is returned to the caller.
 
 ### Test Coverage
 
-**Model Security Tests (37 tests):**
+**Model Security Tests (58 tests):**
 - Property allowlist enforcement
 - Each security control independently
 - Environment variable vs properties file configuration
 - Valid configurations that should pass
-- Engine-specific validation (Python/MPI only)
+- Non-Python/MPI engines refused, whether configured or inferred
 
 **Adapter Security Tests (18 tests):**
 - Adapter with `model.py` → blocked
@@ -240,7 +243,7 @@ The model/adapter will not load, and the error is returned to the caller.
 **Model Validation:**
 1. Check if secure mode is enabled (`SAGEMAKER_SECURE_MODE=true`)
 2. Verify security controls are configured
-3. Skip validation for non-Python/MPI engines
+3. Refuse any engine other than Python or MPI
 4. Validate properties against allowlist
 5. Check options based on enabled controls
 6. Scan untrusted directories for forbidden files
@@ -281,7 +284,7 @@ This plugin is automatically enabled by SageMaker when deploying models with sec
 
 ## Limitations
 
-- Only validates Python and MPI engines
+- Only the Python and MPI engines are supported; other engines are refused
 - Cannot be enabled outside of SageMaker platform
 - Allowlist is fixed at compile time (requires code change to modify)
 - File scanning is recursive and may impact startup time for large model directories

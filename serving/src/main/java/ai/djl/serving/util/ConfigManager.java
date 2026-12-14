@@ -13,6 +13,7 @@
 package ai.djl.serving.util;
 
 import ai.djl.serving.Arguments;
+import ai.djl.serving.http.IllegalConfigurationException;
 import ai.djl.serving.wlm.util.SageMakerCompatibility;
 import ai.djl.serving.wlm.util.WlmConfigManager;
 import ai.djl.util.Ec2Utils;
@@ -28,6 +29,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.management.ManagementFactory;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -396,7 +398,105 @@ public final class ConfigManager {
                 }
             }
         }
+        checkPluginFoldersTrusted(list);
         return list;
+    }
+
+    /**
+     * In SageMaker Secure Mode, refuses any plugin folder that overlaps an untrusted channel.
+     *
+     * <p>Plugin jars run as soon as they are loaded, before the Secure Mode plugin checks any
+     * model, so this check cannot live in that plugin. The plugin folder can be set from the
+     * environment ({@code SERVING_PLUGIN_FOLDER}), and the folder is scanned recursively, so a
+     * folder inside a channel and a folder that contains one are both refused.
+     *
+     * @param folders the plugin folders to check
+     */
+    static void checkPluginFoldersTrusted(List<Path> folders) {
+        if (!isSecureMode()) {
+            return;
+        }
+        for (Path folder : folders) {
+            if (overlapsUntrustedChannel(folder)) {
+                throw new IllegalConfigurationException(
+                        "Plugin folder "
+                                + folder
+                                + " overlaps an untrusted channel, which is prohibited in Secure"
+                                + " Mode.");
+            }
+        }
+    }
+
+    /**
+     * In SageMaker Secure Mode, refuses a workflow definition that the platform cannot trust.
+     *
+     * <p>A workflow definition sets each model's engine, options and arguments directly, outside
+     * the model properties that the Secure Mode plugin checks. A definition read from an untrusted
+     * channel (for example a {@code workflow.json} in the model directory) or from a remote URL is
+     * therefore refused. Built-in templates on the server class path are allowed.
+     *
+     * @param uri the workflow definition location
+     */
+    public static void checkWorkflowTrusted(URI uri) {
+        if (!isSecureMode()) {
+            return;
+        }
+        String scheme = uri.getScheme();
+        URI location = uri;
+        if ("jar".equalsIgnoreCase(scheme)) {
+            String inner = uri.getRawSchemeSpecificPart();
+            int sep = inner.indexOf("!/");
+            location = URI.create(sep >= 0 ? inner.substring(0, sep) : inner);
+            scheme = location.getScheme();
+        }
+        if (!"file".equalsIgnoreCase(scheme)) {
+            throw new IllegalConfigurationException(
+                    "Workflow "
+                            + uri
+                            + " is not a local file, which is prohibited in Secure Mode.");
+        }
+        if (overlapsUntrustedChannel(Paths.get(location))) {
+            throw new IllegalConfigurationException(
+                    "Workflow "
+                            + uri
+                            + " is in an untrusted channel, which is prohibited in Secure"
+                            + " Mode.");
+        }
+    }
+
+    private static boolean isSecureMode() {
+        return Boolean.parseBoolean(Utils.getenv("SAGEMAKER_SECURE_MODE"));
+    }
+
+    /**
+     * Returns whether a path is inside an untrusted channel, or contains one, compared by real
+     * path.
+     */
+    private static boolean overlapsUntrustedChannel(Path path) {
+        String channels = Utils.getenv("SAGEMAKER_UNTRUSTED_CHANNELS");
+        if (channels == null) {
+            return false;
+        }
+        Path real = toRealPath(path);
+        for (String entry : channels.split(",")) {
+            String channel = entry.trim();
+            if (channel.isEmpty()) {
+                continue;
+            }
+            Path untrusted = toRealPath(Paths.get(channel));
+            if (real.startsWith(untrusted) || untrusted.startsWith(real)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Path toRealPath(Path path) {
+        try {
+            return path.toRealPath();
+        } catch (IOException e) {
+            return path.toAbsolutePath().normalize();
+        }
     }
 
     /**
