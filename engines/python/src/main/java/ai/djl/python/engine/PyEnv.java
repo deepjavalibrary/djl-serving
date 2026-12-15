@@ -42,6 +42,10 @@ public class PyEnv {
     static final Logger logger = LoggerFactory.getLogger(PyEnv.class);
 
     private static int clusterSize;
+    private static final String[] MODEL_LOCKED_VARIABLES = {
+        "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP"
+    };
+
     private static String engineCacheDir;
     private static String version;
     private static EventLoopGroup eventLoopGroup;
@@ -160,8 +164,10 @@ public class PyEnv {
     /**
      * Builds the {@code PYTHONPATH} of a worker.
      *
-     * <p>The worker's cwd is the model directory, so an empty or relative entry imports from the
-     * model whatever else the path holds.
+     * <p>Outside Secure Mode the worker's cwd is the model directory, so an empty or relative entry
+     * imports from the model whatever else the path holds. In Secure Mode the cwd is the engine
+     * cache directory, and such entries are still dropped because they would resolve against
+     * whatever directory a child is started in.
      *
      * @param inherited the server's own {@code PYTHONPATH}, or null
      * @param cacheDir the engine cache directory
@@ -648,9 +654,17 @@ public class PyEnv {
     /**
      * Builds the environment of a worker.
      *
-     * <p>When custom scripts are disallowed, {@code PYTHONSAFEPATH=1} keeps the working directory
-     * and script directory off the import path of the worker's children. It is set after the
-     * model's own {@code env} option so that a model cannot turn it off.
+     * <p>Outside Secure Mode the model's own {@code env} option is applied last and wins. When
+     * custom scripts are disallowed the model may not change how the interpreter finds code, so
+     * after applying it:
+     *
+     * <ul>
+     *   <li>{@code PYTHONPATH} is set to {@code pythonPath} again;
+     *   <li>{@code PYTHONSAFEPATH=1} keeps the working directory and script directory off the
+     *       import path of the worker's children;
+     *   <li>{@code PYTHONHOME}, {@code PYTHONUSERBASE} and {@code PYTHONSTARTUP} go back to the
+     *       server's own value, or are unset if the server has none.
+     * </ul>
      *
      * @param inherited the server's own environment
      * @param pythonPath the worker's {@code PYTHONPATH}
@@ -667,6 +681,15 @@ public class PyEnv {
         environment.put("PYTHONPATH", pythonPath);
         environment.putAll(envs);
         if (customScriptsDisallowed) {
+            for (String name : MODEL_LOCKED_VARIABLES) {
+                String value = inherited.get(name);
+                if (value == null) {
+                    environment.remove(name);
+                } else {
+                    environment.put(name, value);
+                }
+            }
+            environment.put("PYTHONPATH", pythonPath);
             environment.put("PYTHONSAFEPATH", "1");
         }
         return environment;

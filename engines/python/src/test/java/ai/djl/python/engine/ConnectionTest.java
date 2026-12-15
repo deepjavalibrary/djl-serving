@@ -30,12 +30,15 @@ import org.testng.annotations.Test;
 import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 public class ConnectionTest {
@@ -346,12 +349,85 @@ public class ConnectionTest {
     }
 
     @Test
-    public void testWorkerLeavesModelDirWhenCustomScriptsAreDisallowed() {
-        // Children started with python -c, -m or spawn import from the working directory first.
+    public void testWorkingDirectoryOfWorker() {
         File model = new File("/opt/ml/model");
         Assert.assertEquals(Connection.getWorkingDirectory(model, "/cache/python", false), model);
         Assert.assertEquals(
                 Connection.getWorkingDirectory(model, "/cache/python", true),
                 new File("/cache/python"));
+    }
+
+    @Test
+    public void testStartedWorkerLeavesModelDirWhenCustomScriptsAreDisallowed()
+            throws IOException, ModelException {
+        // Children started with python -c, -m or spawn import from the working directory first.
+        Path procRoot = Paths.get("/proc");
+        if (!Files.isDirectory(procRoot.resolve("self"))) {
+            throw new SkipException("/proc is not available.");
+        }
+        String[] names = {"SAGEMAKER_SECURE_MODE", "SAGEMAKER_SECURITY_CONTROLS"};
+        for (String name : names) {
+            if (System.getenv(name) != null) {
+                throw new SkipException(name + " is set in the environment.");
+            }
+        }
+        Path modelDir = Paths.get("src/test/resources/echo").toRealPath();
+        Path cacheDir = Paths.get(PyEnv.getEngineCacheDir()).toRealPath();
+        try (Model model = newModel()) {
+            // the model asks for the safe path to be off; only Secure Mode may override that
+            PyEnv pyEnv = new PyEnv(false);
+            pyEnv.addEnv("PYTHONSAFEPATH", "0");
+
+            Process process = Connection.startPython(pyEnv, model, 0, 64109, null);
+            try {
+                Assert.assertEquals(workingDirectory(process), modelDir);
+                Assert.assertEquals(environment(process).get("PYTHONSAFEPATH"), "0");
+            } finally {
+                stop(process, 64109);
+            }
+
+            System.setProperty("SAGEMAKER_SECURE_MODE", "true");
+            System.setProperty("SAGEMAKER_SECURITY_CONTROLS", "DISALLOW_CUSTOM_INFERENCE_SCRIPTS");
+            process = Connection.startPython(pyEnv, model, 0, 64110, null);
+            try {
+                Assert.assertEquals(workingDirectory(process), cacheDir);
+                Map<String, String> environment = environment(process);
+                Assert.assertEquals(environment.get("PYTHONSAFEPATH"), "1");
+                String[] entries = environment.get("PYTHONPATH").split(File.pathSeparator);
+                Assert.assertTrue(Arrays.asList(entries).contains(PyEnv.getEngineCacheDir()));
+                Assert.assertFalse(Arrays.asList(entries).contains(modelDir.toString()));
+            } finally {
+                stop(process, 64110);
+            }
+        } finally {
+            for (String name : names) {
+                System.clearProperty(name);
+            }
+        }
+    }
+
+    private static Path workingDirectory(Process process) throws IOException {
+        return Files.readSymbolicLink(Paths.get("/proc/" + process.pid() + "/cwd"));
+    }
+
+    private static Map<String, String> environment(Process process) throws IOException {
+        byte[] bytes = Files.readAllBytes(Paths.get("/proc/" + process.pid() + "/environ"));
+        Map<String, String> environment = new HashMap<>();
+        for (String entry : new String(bytes, StandardCharsets.UTF_8).split("\0")) {
+            int index = entry.indexOf('=');
+            if (index > 0) {
+                environment.put(entry.substring(0, index), entry.substring(index + 1));
+            }
+        }
+        return environment;
+    }
+
+    private static void stop(Process process, int port) {
+        try {
+            process.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        Utils.deleteQuietly(Paths.get(sockPath(port)));
     }
 }

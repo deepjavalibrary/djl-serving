@@ -196,19 +196,42 @@ public class PyEnvTest {
     }
 
     @Test
-    public void testSafePathSetWhenCustomScriptsAreDisallowed() {
-        Map<String, String> inherited = Map.of("HOME", "/root", "PYTHONSAFEPATH", "");
-        // A model's env option must not turn the safe path off or put "." back on the path.
-        Map<String, String> envs = Map.of("PYTHONSAFEPATH", "0", "FOO", "bar");
+    public void testModelEnvCannotChangeImportPathWhenCustomScriptsAreDisallowed() {
+        Map<String, String> inherited =
+                Map.of("HOME", "/root", "PYTHONSAFEPATH", "", "PYTHONHOME", "/server/python");
+        // A model's env option must not turn the safe path off, move the import path, or point the
+        // interpreter at another installation, user site or startup script.
+        Map<String, String> envs =
+                Map.of(
+                        "PYTHONSAFEPATH", "0",
+                        "PYTHONPATH", "/model",
+                        "PYTHONHOME", "/model/python",
+                        "PYTHONUSERBASE", "/model/user",
+                        "PYTHONSTARTUP", "/model/startup.py",
+                        "FOO", "bar");
 
         Map<String, String> refused = PyEnv.buildEnvironment(inherited, "/cache", envs, true);
         Assert.assertEquals(refused.get("PYTHONSAFEPATH"), "1");
         Assert.assertEquals(refused.get("PYTHONPATH"), "/cache");
-        Assert.assertEquals(refused.get("FOO"), "bar");
+        Assert.assertEquals(refused.get("PYTHONHOME"), "/server/python", "server value restored");
+        Assert.assertFalse(refused.containsKey("PYTHONUSERBASE"), refused.toString());
+        Assert.assertFalse(refused.containsKey("PYTHONSTARTUP"), refused.toString());
+        Assert.assertEquals(refused.get("FOO"), "bar", "other options are kept");
         Assert.assertEquals(refused.get("HOME"), "/root");
 
+        // Outside Secure Mode the model's values are kept as before.
         Map<String, String> allowed = PyEnv.buildEnvironment(inherited, "/cache", envs, false);
-        Assert.assertEquals(allowed.get("PYTHONSAFEPATH"), "0", "unchanged outside Secure Mode");
+        Assert.assertEquals(allowed.get("PYTHONSAFEPATH"), "0");
+        Assert.assertEquals(allowed.get("PYTHONPATH"), "/model");
+        Assert.assertEquals(allowed.get("PYTHONHOME"), "/model/python");
+        Assert.assertEquals(allowed.get("PYTHONUSERBASE"), "/model/user");
+        Assert.assertEquals(allowed.get("PYTHONSTARTUP"), "/model/startup.py");
+
+        // Without a model option the server's PYTHONSAFEPATH is not touched outside Secure Mode.
+        Map<String, String> untouched =
+                PyEnv.buildEnvironment(inherited, "/cache", Map.of(), false);
+        Assert.assertEquals(untouched.get("PYTHONSAFEPATH"), "");
+        Assert.assertEquals(untouched.get("PYTHONHOME"), "/server/python");
     }
 
     private static List<String> entries(String pythonPath) {

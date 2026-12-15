@@ -53,23 +53,38 @@ PLANTED_MULTIPROCESSING = textwrap.dedent("""
             break
 """)
 
-# Starts children the way vLLM does: a spawn child, then "-c" and "-m" children.
+# Starts children the way vLLM does: a spawn child, then "-c" and "-m" children. Each child's
+# exit status goes to RESULT, so that a child that crashed cannot look like one that imported
+# nothing. "-m json.tool" needs the real json package, which a planted json.py is not.
 WORKER = textwrap.dedent("""
     import multiprocessing
+    import os
     import subprocess
     import sys
 
     def child():
         pass
 
+    def record(name, code):
+        with open(os.environ["RESULT"], "a") as f:
+            f.write(f"{name} {code}\\n")
+
     if __name__ == "__main__":
         multiprocessing.set_start_method("spawn")
         process = multiprocessing.Process(target=child)
         process.start()
         process.join(60)
-        subprocess.run([sys.executable, "-c", "import json"], timeout=60)
-        subprocess.run([sys.executable, "-m", "json"], timeout=60)
+        record("spawn", process.exitcode)
+        done = subprocess.run([sys.executable, "-c", "import json"], timeout=60)
+        record("c", done.returncode)
+        done = subprocess.run([sys.executable, "-m", "json.tool"],
+                              input=b"{}",
+                              stdout=subprocess.DEVNULL,
+                              timeout=60)
+        record("m", done.returncode)
 """)
+
+CHILDREN_OK = ["spawn 0", "c 0", "m 0"]
 
 
 class TestWorkerImportPath(unittest.TestCase):
@@ -88,48 +103,66 @@ class TestWorkerImportPath(unittest.TestCase):
         self.worker = os.path.join(self.cache_dir, "worker.py")
         self._write(self.worker, WORKER)
         self.marker = os.path.join(self.tmp, "marker.txt")
+        self.result = os.path.join(self.tmp, "result.txt")
 
     @staticmethod
     def _write(path, content):
         with open(path, "w") as f:
             f.write(content)
 
+    @staticmethod
+    def _read(path):
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return f.read().splitlines()
+
     def _run_worker(self, cwd, safe_path):
+        """Returns (return code, modules that ran from the model dir, child results)."""
+        # Keep what an interpreter needs to start (PATH, HOME, LD_LIBRARY_PATH, ...) and
+        # drop the PYTHON* variables of the host so they cannot change the import path.
         env = {
-            "PATH": os.environ.get("PATH", ""),
-            "MARKER": self.marker,
-            "PYTHONPATH": self.cache_dir,
+            k: v
+            for k, v in os.environ.items() if not k.startswith("PYTHON")
         }
+        env["MARKER"] = self.marker
+        env["RESULT"] = self.result
+        env["PYTHONPATH"] = self.cache_dir
         if safe_path:
             env["PYTHONSAFEPATH"] = "1"
-        subprocess.run([sys.executable, self.worker],
-                       cwd=cwd,
-                       env=env,
-                       stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL,
-                       timeout=180)
-        if not os.path.exists(self.marker):
-            return []
-        with open(self.marker) as f:
-            return f.read().split()
+        done = subprocess.run([sys.executable, self.worker],
+                              cwd=cwd,
+                              env=env,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL,
+                              timeout=180)
+        return done.returncode, self._read(self.marker), self._read(
+            self.result)
+
+    def _assert_imports_nothing(self, cwd, safe_path):
+        code, ran, children = self._run_worker(cwd, safe_path)
+        self.assertEqual(code, 0, "the worker must run to the end")
+        self.assertEqual(children, CHILDREN_OK,
+                         "every child must have started and exited 0")
+        self.assertEqual(ran, [])
 
     def test_model_dir_as_cwd_imports_planted_modules(self):
         # Control: how the worker was started before the fix.
-        ran = self._run_worker(self.model_dir, safe_path=False)
+        _, ran, _ = self._run_worker(self.model_dir, safe_path=False)
         self.assertIn("multiprocessing", ran)
         self.assertIn("json", ran)
 
     def test_cache_dir_as_cwd_imports_nothing(self):
         # Holds on every Python version, including those that ignore PYTHONSAFEPATH.
-        self.assertEqual(self._run_worker(self.cache_dir, safe_path=False), [])
+        self._assert_imports_nothing(self.cache_dir, safe_path=False)
 
     @unittest.skipIf(sys.version_info < (3, 11),
                      "PYTHONSAFEPATH needs Python 3.11")
     def test_safe_path_imports_nothing(self):
-        self.assertEqual(self._run_worker(self.model_dir, safe_path=True), [])
+        self._assert_imports_nothing(self.model_dir, safe_path=True)
 
     def test_secure_mode_launch_imports_nothing(self):
-        self.assertEqual(self._run_worker(self.cache_dir, safe_path=True), [])
+        self._assert_imports_nothing(self.cache_dir, safe_path=True)
 
 
 if __name__ == "__main__":
