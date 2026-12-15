@@ -35,6 +35,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 public class PyEnvTest {
 
@@ -192,6 +193,22 @@ public class PyEnvTest {
                 System.clearProperty(name);
             }
         }
+    }
+
+    @Test
+    public void testSafePathSetWhenCustomScriptsAreDisallowed() {
+        Map<String, String> inherited = Map.of("HOME", "/root", "PYTHONSAFEPATH", "");
+        // A model's env option must not turn the safe path off or put "." back on the path.
+        Map<String, String> envs = Map.of("PYTHONSAFEPATH", "0", "FOO", "bar");
+
+        Map<String, String> refused = PyEnv.buildEnvironment(inherited, "/cache", envs, true);
+        Assert.assertEquals(refused.get("PYTHONSAFEPATH"), "1");
+        Assert.assertEquals(refused.get("PYTHONPATH"), "/cache");
+        Assert.assertEquals(refused.get("FOO"), "bar");
+        Assert.assertEquals(refused.get("HOME"), "/root");
+
+        Map<String, String> allowed = PyEnv.buildEnvironment(inherited, "/cache", envs, false);
+        Assert.assertEquals(allowed.get("PYTHONSAFEPATH"), "0", "unchanged outside Secure Mode");
     }
 
     private static List<String> entries(String pythonPath) {

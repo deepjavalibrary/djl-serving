@@ -629,20 +629,47 @@ public class PyEnv {
 
     String[] getEnvironmentVars(Model model) {
         List<String> envList = new ArrayList<>();
-        Map<String, String> environment = new ConcurrentHashMap<>(Utils.getenv());
-        environment.put(
-                "PYTHONPATH",
+        boolean disallowed = customScriptsDisallowed();
+        String pythonPath =
                 buildPythonPath(
                         Utils.getenv("PYTHONPATH"),
                         engineCacheDir,
                         model.getModelPath().toAbsolutePath().toString(),
-                        customScriptsDisallowed()));
-        environment.putAll(envs);
+                        disallowed);
+        Map<String, String> environment =
+                buildEnvironment(Utils.getenv(), pythonPath, envs, disallowed);
         for (Map.Entry<String, String> entry : environment.entrySet()) {
             envList.add(entry.getKey() + '=' + entry.getValue());
         }
 
         return envList.toArray(new String[0]);
+    }
+
+    /**
+     * Builds the environment of a worker.
+     *
+     * <p>When custom scripts are disallowed, {@code PYTHONSAFEPATH=1} keeps the working directory
+     * and script directory off the import path of the worker's children. It is set after the
+     * model's own {@code env} option so that a model cannot turn it off.
+     *
+     * @param inherited the server's own environment
+     * @param pythonPath the worker's {@code PYTHONPATH}
+     * @param envs environment variables from the model's {@code env} option
+     * @param customScriptsDisallowed whether the model may not supply its own Python
+     * @return the worker environment
+     */
+    static Map<String, String> buildEnvironment(
+            Map<String, String> inherited,
+            String pythonPath,
+            Map<String, String> envs,
+            boolean customScriptsDisallowed) {
+        Map<String, String> environment = new ConcurrentHashMap<>(inherited);
+        environment.put("PYTHONPATH", pythonPath);
+        environment.putAll(envs);
+        if (customScriptsDisallowed) {
+            environment.put("PYTHONSAFEPATH", "1");
+        }
+        return environment;
     }
 
     private static int getDefaultTimeout(String key, int def) {

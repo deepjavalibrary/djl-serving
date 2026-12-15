@@ -27,6 +27,7 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
+import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.file.Files;
@@ -342,5 +343,15 @@ public class ConnectionTest {
         Model model = Model.newInstance("probe", Device.cpu(), "Python");
         model.load(Paths.get("src/test/resources/echo"));
         return model;
+    }
+
+    @Test
+    public void testWorkerLeavesModelDirWhenCustomScriptsAreDisallowed() {
+        // Children started with python -c, -m or spawn import from the working directory first.
+        File model = new File("/opt/ml/model");
+        Assert.assertEquals(Connection.getWorkingDirectory(model, "/cache/python", false), model);
+        Assert.assertEquals(
+                Connection.getWorkingDirectory(model, "/cache/python", true),
+                new File("/cache/python"));
     }
 }

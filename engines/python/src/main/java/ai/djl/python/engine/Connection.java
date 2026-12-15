@@ -104,7 +104,32 @@ class Connection {
         String[] envp = pyEnv.getEnvironmentVars(model);
         logger.debug("cmd: {}", (Object) args);
 
-        return Runtime.getRuntime().exec(args, envp, modelPath);
+        File workingDir =
+                getWorkingDirectory(
+                        modelPath, PyEnv.getEngineCacheDir(), PyEnv.customScriptsDisallowed());
+        return Runtime.getRuntime().exec(args, envp, workingDir);
+    }
+
+    /**
+     * Returns the working directory of the Python worker.
+     *
+     * <p>Python puts the working directory first on the import path of every child started with
+     * {@code python -c}, {@code python -m} or the multiprocessing spawn method, and inference
+     * libraries start such children. When custom scripts are disallowed the model directory is
+     * untrusted, so the worker runs from the server-owned engine cache directory instead. The model
+     * directory is still passed to the worker as {@code --model-dir}.
+     *
+     * @param modelPath the model directory
+     * @param engineCacheDir the Python engine cache directory
+     * @param customScriptsDisallowed whether the model may not supply its own Python
+     * @return the directory to start the worker in
+     */
+    static File getWorkingDirectory(
+            File modelPath, String engineCacheDir, boolean customScriptsDisallowed) {
+        if (customScriptsDisallowed) {
+            return new File(engineCacheDir);
+        }
+        return modelPath;
     }
 
     /**
