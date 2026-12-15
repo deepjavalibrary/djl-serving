@@ -57,6 +57,7 @@ public abstract class GrpcServer {
             for (Path path : pluginsFolders) {
                 Path file = path.resolve(fileName);
                 if (Files.isRegularFile(file)) {
+                    ConfigManager.checkPluginJarTrusted(file);
                     urls[0] = file.toUri().toURL();
                     logger.info("Found gPRC plugin: {}", file);
                     break;

@@ -15,6 +15,7 @@ package ai.djl.serving.workflow;
 import ai.djl.modality.Input;
 import ai.djl.modality.Output;
 import ai.djl.repository.FilenameUtils;
+import ai.djl.serving.util.ConfigManager;
 import ai.djl.serving.util.MutableClassLoader;
 import ai.djl.serving.wlm.ModelInfo;
 import ai.djl.serving.wlm.WorkerPoolConfig;
@@ -108,6 +109,7 @@ public class WorkflowDefinition {
 
     static WorkflowDefinition parse(String name, URI uri, Map<String, String> templateReplacements)
             throws IOException {
+        ConfigManager.checkWorkflowTrusted(uri);
         String type = FilenameUtils.getFileExtension(Objects.requireNonNull(uri.toString()));
 
         // Default model_dir template replacement
@@ -139,10 +141,15 @@ public class WorkflowDefinition {
                                     l -> {
                                         for (Entry<String, String> replacement :
                                                 templateReplacements.entrySet()) {
-                                            l =
-                                                    l.replace(
-                                                            "{" + replacement.getKey() + "}",
-                                                            replacement.getValue());
+                                            String token = "{" + replacement.getKey() + "}";
+                                            if (l.contains(token)) {
+                                                l =
+                                                        l.replace(
+                                                                token,
+                                                                ConfigManager.escapeTemplateValue(
+                                                                        type,
+                                                                        replacement.getValue()));
+                                            }
                                         }
                                         return l;
                                     })

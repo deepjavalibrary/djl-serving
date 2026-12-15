@@ -192,12 +192,12 @@ Adapter.newInstance() → validateAdapterSecurity()
 
 ### Engine Filtering
 
-Only Python and MPI engines are validated:
+Only Python and MPI engines are supported. Any other resolved engine is refused, whether it came from `serving.properties`, env or file inference:
 ```java
 String engine = modelInfo.getEngineName();
 if (!"Python".equals(engine) && !"MPI".equals(engine)) {
-    logger.info("Skipping security check for engine: {}", engine);
-    return;
+    throw new IllegalConfigurationException(
+            "Engine " + engine + " is not supported in Secure Mode. Use the Python or MPI engine.");
 }
 ```
 

@@ -218,6 +218,7 @@ public class FolderScanPluginManager implements PluginManager {
                             String name = f.toFile().getName().toLowerCase(Locale.ROOT);
                             try {
                                 if (Files.isRegularFile(f) && name.endsWith(".jar")) {
+                                    ConfigManager.checkPluginJarTrusted(f);
                                     ret.add(f.toUri().toURL());
                                 }
                             } catch (MalformedURLException e) {
