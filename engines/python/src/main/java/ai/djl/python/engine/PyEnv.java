@@ -43,7 +43,7 @@ public class PyEnv {
 
     private static int clusterSize;
     private static final String[] MODEL_LOCKED_VARIABLES = {
-        "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP"
+        "PYTHONHOME", "PYTHONUSERBASE", "PYTHONSTARTUP", "HOME"
     };
 
     private static String engineCacheDir;
