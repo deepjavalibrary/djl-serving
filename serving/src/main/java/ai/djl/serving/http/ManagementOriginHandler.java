@@ -50,16 +50,17 @@ import java.util.Set;
  *
  * <ul>
  *   <li><b>Host check</b> ({@code management_host_check}, default {@code true}): the {@code Host}
- *       header of every request to a management route or a console API route ({@code
- *       /console/api/*}) is inspected, regardless of method. Loopback names ({@code localhost}), IP
- *       literals (IPv4 and bracketed or bare IPv6, any address) and host names listed in {@code
- *       management_allowed_hosts} are accepted; the host names of the configured {@code
- *       management_address} and {@code inference_address} are accepted automatically. Any other
- *       host name, or a missing {@code Host} header, is rejected with {@code 403}. Inference routes
- *       ({@code /ping}, {@code /invocations}, {@code /predictions/*}, {@code /models/{m}/invoke},
- *       {@code /v1/chat/completions}, ...) are never inspected on a connector that serves them (a
- *       {@code BOTH} connector); on a dedicated {@code MANAGEMENT} connector there is no inference
- *       handler, so such a path reaches a management operation and stays protected.
+ *       header of every request to a management route, a console API route ({@code /console/api/*})
+ *       or the plugin listing route ({@code /plugins}) is inspected, regardless of method. Loopback
+ *       names ({@code localhost}), IP literals (IPv4 and bracketed or bare IPv6, any address) and
+ *       host names listed in {@code management_allowed_hosts} are accepted; the host names of the
+ *       configured {@code management_address} and {@code inference_address} are accepted
+ *       automatically. Any other host name, or a missing {@code Host} header, is rejected with
+ *       {@code 403}. Inference routes ({@code /ping}, {@code /invocations}, {@code /predictions/*},
+ *       {@code /models/{m}/invoke}, {@code /v1/chat/completions}, ...) are never inspected on a
+ *       connector that serves them (a {@code BOTH} connector); on a dedicated {@code MANAGEMENT}
+ *       connector there is no inference handler, so such a path reaches a management operation and
+ *       stays protected.
  *   <li><b>Origin check</b> ({@code management_origin_check}, default {@code true}): the {@code
  *       Origin} and {@code Sec-Fetch-Site} headers of state-changing requests are inspected. A
  *       request is state changing when it uses a mutating method ({@code POST}, {@code PUT}, {@code
@@ -78,6 +79,7 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
 
     private static final String SEC_FETCH_SITE = "Sec-Fetch-Site";
     private static final String CONSOLE_API_PREFIX = "/console/api/";
+    private static final String PLUGINS_PATH_SEGMENT = "plugins";
 
     private boolean ssl;
     private boolean inferenceExempt;
@@ -243,7 +245,7 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
             // checked rather than exempted.
             return false;
         }
-        return isManagementRoute(req) || isConsoleApiRoute(req);
+        return isManagementRoute(req) || isConsoleApiRoute(req) || isPluginManagementRoute(req);
     }
 
     private boolean isInferenceRoute(FullHttpRequest req) {
@@ -271,6 +273,18 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
 
     private static boolean isConsoleApiRoute(FullHttpRequest req) {
         return path(req.uri()).startsWith(CONSOLE_API_PREFIX);
+    }
+
+    /**
+     * Returns whether the request targets the plugin-management route served by a plugin. serving
+     * cannot depend on the plugin module, so the route is matched here on the decoded path, on the
+     * leading {@code /plugins} segment, tolerating a trailing path segment or a query string the
+     * way the plugin's own handler matches it. The route is read-only, so like any read it stays
+     * subject to the host check and clears the origin check.
+     */
+    private static boolean isPluginManagementRoute(FullHttpRequest req) {
+        String[] segments = decodedSegments(req.uri());
+        return segments.length >= 2 && PLUGINS_PATH_SEGMENT.equals(segments[1]);
     }
 
     /**

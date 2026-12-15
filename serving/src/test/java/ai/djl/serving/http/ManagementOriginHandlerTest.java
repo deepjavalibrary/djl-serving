@@ -479,6 +479,38 @@ public class ManagementOriginHandlerTest {
         assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
     }
 
+    @Test
+    public void testPluginsForeignHostBlocked() {
+        // The plugin listing is a read, allowed by the origin check, but still host-checked.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/plugins", "attacker.example:8080");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testPluginsLoopbackHostsAllowed() {
+        for (String host : new String[] {"localhost:8080", "127.0.0.1:8080"}) {
+            FullHttpRequest req = requestWithHost(HttpMethod.GET, "/plugins", host);
+            assertAllowed(req);
+        }
+    }
+
+    @Test
+    public void testPluginsForeignOriginAllowedHostAllowed() {
+        // Read-only route: a foreign Origin passes the origin check as long as the Host is allowed.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/plugins", "localhost:8080");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testPluginsHostCheckDisabledAllowsForeignHost()
+            throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_host_check", "false");
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/plugins", "attacker.example:8080");
+        assertAllowed(req);
+    }
+
     private static FullHttpRequest requestWithHost(HttpMethod method, String uri, String host) {
         FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, uri);
         req.headers().set(HttpHeaderNames.HOST, host);
