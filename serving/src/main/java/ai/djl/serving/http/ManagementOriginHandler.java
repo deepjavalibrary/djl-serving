@@ -140,7 +140,19 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         }
 
         FullHttpRequest req = (FullHttpRequest) msg;
-        if (!isProtectedRoute(req)) {
+        boolean protectedRoute;
+        try {
+            protectedRoute = isProtectedRoute(req);
+        } catch (IllegalArgumentException e) {
+            // Matching the plugin route decodes the path, which throws on a malformed
+            // percent-encoded path (for example /plugins/%zz). Answer with 400 through reject(),
+            // which releases the aggregated request, rather than letting the exception escape
+            // channelRead, drop the connection and leak the request buffer.
+            logger.debug("Rejecting request with malformed path {}", req.uri(), e);
+            reject(ctx, msg, HttpResponseStatus.BAD_REQUEST, "Request path could not be decoded.");
+            return;
+        }
+        if (!protectedRoute) {
             // Inference routes, static files and anything else pass through untouched.
             ctx.fireChannelRead(msg);
             return;

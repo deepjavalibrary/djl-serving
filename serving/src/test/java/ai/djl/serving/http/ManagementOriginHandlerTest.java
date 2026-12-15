@@ -458,6 +458,15 @@ public class ManagementOriginHandlerTest {
     }
 
     @Test
+    public void testPluginRouteMalformedPathRejected() {
+        // A malformed percent-encoded path that matches no management route still reaches the
+        // plugin-route decode. It must return 400 and release the request rather than letting the
+        // decode exception escape the handler and drop the connection.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/plugins/%zz", "localhost:8080");
+        assertBlocked(req, HttpResponseStatus.BAD_REQUEST.code());
+    }
+
+    @Test
     public void testConfiguredUnderscoreHostAllowed() throws ReflectiveOperationException {
         // Connector accepts a configured name with an underscore, so the host check must too.
         ConfigManagerTest.setConfiguration(
