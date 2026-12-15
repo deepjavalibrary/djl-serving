@@ -337,6 +337,85 @@ public class ManagementOriginHandlerTest {
         assertAllowed(req);
     }
 
+    @Test
+    public void testLoggingHeadCrossOriginBlocked() {
+        // The logging handler does not restrict the method, so a read method other than GET still
+        // reconfigures logging and must clear the origin check.
+        FullHttpRequest req = request(HttpMethod.HEAD, "/server/logging?level=debug");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testLoggingTrailingSegmentCrossOriginBlocked() {
+        // A trailing path segment still routes to the logging handler downstream.
+        FullHttpRequest req = request(HttpMethod.GET, "/server/logging/extra?level=debug");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testLoggingPercentEncodedCrossOriginBlocked() {
+        // The downstream handler matches the decoded path, so a percent-encoded path must too.
+        FullHttpRequest req = request(HttpMethod.GET, "/server/%6cogging?level=debug");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testRestartTrailingSegmentCrossOriginBlocked() {
+        FullHttpRequest req = request(HttpMethod.GET, "/console/api/restart/extra");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testAllowlistedOriginCrossSiteAllowed() throws ReflectiveOperationException {
+        // An explicitly trusted origin stays allowed even when the browser labels the request
+        // cross-site; the trusted Origin is consulted before the Sec-Fetch-Site rejection.
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(),
+                "management_allowed_origins",
+                "https://console.internal.example.com");
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=s3://bucket/model");
+        req.headers().set(HttpHeaderNames.ORIGIN, "https://console.internal.example.com");
+        req.headers().set("Sec-Fetch-Site", "cross-site");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testUntrustedOriginCrossSiteStillBlocked() {
+        // Without a trusted Origin, a cross-site request is still rejected with both headers set.
+        FullHttpRequest req = request(HttpMethod.POST, "/models?url=https://evil.example.com/m");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        req.headers().set("Sec-Fetch-Site", "cross-site");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testInferenceInvokePreflightForeignHostAllowed() {
+        // On a BOTH connector the inference handler serves /models/{m}/invoke for every method,
+        // including the OPTIONS preflight, so the management host check must not apply to it.
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.OPTIONS, "/models/mymodel/invoke", "attacker.example:8080");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testInferenceInvokePreflightCrossOriginAllowed() {
+        FullHttpRequest req = request(HttpMethod.OPTIONS, "/models/mymodel/invoke");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testInferenceInvokeGetForeignHostAllowed() {
+        FullHttpRequest req =
+                requestWithHost(HttpMethod.GET, "/models/mymodel/invoke", "attacker.example:8080");
+        assertAllowed(req);
+    }
+
     private static FullHttpRequest requestWithHost(HttpMethod method, String uri, String host) {
         FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, uri);
         req.headers().set(HttpHeaderNames.HOST, host);

@@ -24,6 +24,7 @@ import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpUtil;
+import io.netty.handler.codec.http.QueryStringDecoder;
 import io.netty.util.NetUtil;
 import io.netty.util.ReferenceCountUtil;
 
@@ -86,6 +87,7 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     private Set<String> allowedHosts;
     private ManagementRequestHandler managementHandler;
     private AdapterManagementRequestHandler adapterHandler;
+    private InferenceRequestHandler inferenceHandler;
 
     /**
      * Constructs a {@code ManagementOriginHandler}.
@@ -105,6 +107,7 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         this.allowedHosts = buildAllowedHosts(config);
         this.managementHandler = new ManagementRequestHandler();
         this.adapterHandler = new AdapterManagementRequestHandler();
+        this.inferenceHandler = new InferenceRequestHandler();
     }
 
     /** {@inheritDoc} */
@@ -142,27 +145,35 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         }
 
         if (originCheckEnabled) {
-            String secFetchSite = headers.get(SEC_FETCH_SITE);
-            if (secFetchSite != null) {
-                String value = secFetchSite.trim().toLowerCase(Locale.ROOT);
-                if (!"same-origin".equals(value) && !"none".equals(value)) {
-                    reject(
-                            ctx,
-                            msg,
-                            HttpResponseStatus.FORBIDDEN,
-                            "Cross-origin request to the management API is not allowed.");
-                    return;
-                }
-            }
-
             String origin = headers.get(HttpHeaderNames.ORIGIN);
-            if (origin != null && !isAllowedOrigin(origin, headers.get(HttpHeaderNames.HOST))) {
+            boolean originTrusted =
+                    origin != null && isAllowedOrigin(origin, headers.get(HttpHeaderNames.HOST));
+            if (origin != null && !originTrusted) {
                 reject(
                         ctx,
                         msg,
                         HttpResponseStatus.FORBIDDEN,
                         "Cross-origin request to the management API is not allowed.");
                 return;
+            }
+
+            // Consult Sec-Fetch-Site only when the Origin has not already established trust. An
+            // explicitly allowlisted or same-origin request stays allowed even if the browser
+            // labels it cross-site or same-site, while a request that carries no trusted Origin is
+            // still rejected when the browser reports a cross-site navigation.
+            if (!originTrusted) {
+                String secFetchSite = headers.get(SEC_FETCH_SITE);
+                if (secFetchSite != null) {
+                    String value = secFetchSite.trim().toLowerCase(Locale.ROOT);
+                    if (!"same-origin".equals(value) && !"none".equals(value)) {
+                        reject(
+                                ctx,
+                                msg,
+                                HttpResponseStatus.FORBIDDEN,
+                                "Cross-origin request to the management API is not allowed.");
+                        return;
+                    }
+                }
             }
         }
 
@@ -192,7 +203,25 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     }
 
     private boolean isProtectedRoute(FullHttpRequest req) {
+        if (isInferenceRoute(req)) {
+            // On the BOTH connector the inference handler precedes the management handlers in the
+            // pipeline, so it serves these routes for every method, including OPTIONS preflights.
+            // They are never a management operation and must stay exempt so that an inference
+            // preflight is treated the same as the inference request it precedes.
+            return false;
+        }
         return isManagementRoute(req) || isConsoleApiRoute(req);
+    }
+
+    private boolean isInferenceRoute(FullHttpRequest req) {
+        try {
+            return inferenceHandler.acceptInboundMessage(req);
+        } catch (Exception e) {
+            // If route matching fails, do not treat the request as inference; the management route
+            // check below still decides whether it is protected.
+            logger.debug("Failed to match inference route for {}", req.uri(), e);
+            return false;
+        }
     }
 
     private boolean isManagementRoute(FullHttpRequest req) {
@@ -215,20 +244,27 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
      * Returns whether the request can change server state and must therefore clear the origin
      * check.
      *
-     * <p>Mutating methods always qualify. A small explicit set of routes change state on {@code
-     * GET} and are listed here so a cross-origin page cannot drive them with a simple request:
+     * <p>Mutating methods always qualify. A small explicit set of routes change state on a read
+     * method and are matched here so a cross-origin page cannot drive them with a simple request:
      * {@code /server/logging} reconfigures logging from a query parameter and {@code
-     * /console/api/restart} exits the process.
+     * /console/api/restart} exits the process. These routes are matched the way the downstream
+     * handlers match them, on the decoded path and tolerating a trailing path segment, and for any
+     * method, because those handlers do not all restrict the method. This keeps the origin check in
+     * front of a request such as {@code HEAD /server/logging}, {@code GET /server/logging/extra} or
+     * a percent-encoded variant that the handler still routes to the same operation.
      */
     private static boolean isStateChanging(FullHttpRequest req) {
         if (isMutatingMethod(req.method())) {
             return true;
         }
-        if (!HttpMethod.GET.equals(req.method())) {
-            return false;
+        String[] segments = decodedSegments(req.uri());
+        if (segments.length >= 3 && "server".equals(segments[1]) && "logging".equals(segments[2])) {
+            return true;
         }
-        String path = path(req.uri());
-        return "/server/logging".equals(path) || "/console/api/restart".equals(path);
+        return segments.length >= 4
+                && "console".equals(segments[1])
+                && "api".equals(segments[2])
+                && "restart".equals(segments[3]);
     }
 
     private boolean isAllowedOrigin(String origin, String host) {
@@ -352,6 +388,17 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     private static String path(String uri) {
         int q = uri.indexOf('?');
         return q < 0 ? uri : uri.substring(0, q);
+    }
+
+    /**
+     * Splits the decoded request path into segments the way the downstream request handlers do, so
+     * route matching here cannot be evaded with percent-encoding or a trailing path segment.
+     *
+     * @param uri the raw request URI
+     * @return the decoded path split on {@code '/'}
+     */
+    private static String[] decodedSegments(String uri) {
+        return new QueryStringDecoder(uri).path().split("/");
     }
 
     private static Set<String> parseAllowedOrigins(String origins) {
