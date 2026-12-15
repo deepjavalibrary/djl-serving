@@ -90,7 +90,7 @@ def load_model_service(model_dir, entry_point, device_id, namespace=None):
                 f"Unable to load entry_point {model_dir}/{entry_point}.py")
         return ModelService(module, model_dir)
 
-    with open("MAR-INF/MANIFEST.json") as f:
+    with open(manifest_file) as f:
         manifest = json.load(f)
 
     model_name = manifest["model"]["modelName"]
