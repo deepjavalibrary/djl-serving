@@ -141,10 +141,15 @@ public class WorkflowDefinition {
                                     l -> {
                                         for (Entry<String, String> replacement :
                                                 templateReplacements.entrySet()) {
-                                            l =
-                                                    l.replace(
-                                                            "{" + replacement.getKey() + "}",
-                                                            replacement.getValue());
+                                            String token = "{" + replacement.getKey() + "}";
+                                            if (l.contains(token)) {
+                                                l =
+                                                        l.replace(
+                                                                token,
+                                                                ConfigManager.escapeTemplateValue(
+                                                                        type,
+                                                                        replacement.getValue()));
+                                            }
                                         }
                                         return l;
                                     })

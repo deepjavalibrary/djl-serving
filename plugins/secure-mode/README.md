@@ -117,8 +117,10 @@ Secure Mode supports only the **Python** and **MPI** engines. A model that resol
 
 Also refused in Secure Mode:
 - Model arguments set through `ARGS_*` environment variables, which bypass the property allowlist
-- A plugin folder inside an untrusted channel, or one that contains a channel (for example `SERVING_PLUGIN_FOLDER=/opt/ml/model/plugins` or `/opt/ml`)
+- A plugin folder inside an untrusted channel, or one that contains a channel (for example `SERVING_PLUGIN_FOLDER=/opt/ml/model/plugins` or `/opt/ml`), and a plugin jar that is a symbolic link into an untrusted channel
+- A model server home (`MODEL_SERVER_HOME`) whose `deps` folder overlaps an untrusted channel, because the jars in `deps` are loaded at startup
 - A workflow definition read from an untrusted channel (for example a `workflow.json` in the model directory) or from a remote URL, because a workflow sets engines and options outside the checked properties
+- Workflow template parameters (for example `model` in `POST /workflows?template=adapter`) are inserted as plain string content, so a value with a quote cannot add models or arguments to the workflow
 
 The plugin folder and workflow checks run in the model server itself (`ConfigManager`), because plugin jars and workflow definitions are loaded before this plugin checks any model.
 

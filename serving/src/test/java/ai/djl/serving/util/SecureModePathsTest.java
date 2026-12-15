@@ -14,12 +14,17 @@ package ai.djl.serving.util;
 
 import ai.djl.serving.ConfigManagerTest;
 import ai.djl.serving.http.IllegalConfigurationException;
+import ai.djl.serving.plugins.FolderScanPluginManager;
+import ai.djl.serving.workflow.BadWorkflowException;
 import ai.djl.serving.workflow.WorkflowDefinition;
+import ai.djl.serving.workflow.WorkflowTemplates;
 import ai.djl.util.Utils;
 
 import org.apache.commons.cli.ParseException;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.testng.Assert;
+import org.testng.SkipException;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -31,7 +36,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
 public class SecureModePathsTest {
@@ -73,7 +80,7 @@ public class SecureModePathsTest {
 
     @Test(expectedExceptions = IllegalConfigurationException.class)
     void testSymlinkIntoUntrustedChannelRefused() throws IOException {
-        Path link = Files.createSymbolicLink(ROOT.resolve("link"), UNTRUSTED.toAbsolutePath());
+        Path link = createLink(ROOT.resolve("link"), UNTRUSTED.toAbsolutePath());
         try (MockedStatic<Utils> mocked = mockUtils()) {
             stubEnv(mocked, "true", UNTRUSTED.toString());
             ConfigManager.checkPluginFoldersTrusted(List.of(link.resolve("plugins")));
@@ -163,6 +170,104 @@ public class SecureModePathsTest {
             stubEnv(mocked, "true", UNTRUSTED.toString());
             ConfigManager.checkWorkflowTrusted(
                     URI.create("jar:" + UNTRUSTED.resolve("app.jar").toUri() + "!/t.json"));
+        }
+    }
+
+    @Test(expectedExceptions = IllegalConfigurationException.class)
+    void testPluginJarLinkedIntoUntrustedChannelRefused() throws IOException {
+        Path jar = UNTRUSTED.resolve("plugin.jar");
+        Files.write(jar, new byte[0]);
+        Path link = createLink(TRUSTED.resolve("plugins/linked.jar"), jar.toAbsolutePath());
+        try (MockedStatic<Utils> mocked = mockUtils()) {
+            stubEnv(mocked, "true", UNTRUSTED.toString());
+            ConfigManager.checkPluginJarTrusted(link);
+        }
+    }
+
+    @Test(expectedExceptions = IllegalConfigurationException.class)
+    void testPluginManagerRefusesJarLinkedIntoUntrustedChannel() throws IOException {
+        Path jar = UNTRUSTED.resolve("plugin.jar");
+        Files.write(jar, new byte[0]);
+        createLink(TRUSTED.resolve("plugins/linked.jar"), jar.toAbsolutePath());
+        ConfigManager config = Mockito.mock(ConfigManager.class);
+        Mockito.when(config.getPluginFolder()).thenReturn(List.of(TRUSTED.resolve("plugins")));
+        try (MockedStatic<Utils> mocked = mockUtils()) {
+            stubEnv(mocked, "true", UNTRUSTED.toString());
+            new FolderScanPluginManager(config).loadPlugins(false);
+        }
+    }
+
+    @Test
+    void testTrustedPluginJarAllowed() throws IOException {
+        Path jar = TRUSTED.resolve("plugins/plugin.jar");
+        Files.write(jar, new byte[0]);
+        try (MockedStatic<Utils> mocked = mockUtils()) {
+            stubEnv(mocked, "true", UNTRUSTED.toString());
+            ConfigManager.checkPluginJarTrusted(jar);
+        }
+    }
+
+    @Test(expectedExceptions = IllegalConfigurationException.class)
+    void testModelServerHomeInUntrustedChannelRefused() {
+        try (MockedStatic<Utils> mocked = mockUtils()) {
+            stubEnv(mocked, "true", UNTRUSTED.toString());
+            mocked.when(() -> Utils.getenv("MODEL_SERVER_HOME"))
+                    .thenReturn(UNTRUSTED.toAbsolutePath().toString());
+            ConfigManager.getModelServerHome();
+        }
+    }
+
+    @Test
+    void testTrustedModelServerHomeAllowed() {
+        try (MockedStatic<Utils> mocked = mockUtils()) {
+            stubEnv(mocked, "true", UNTRUSTED.toString());
+            mocked.when(() -> Utils.getenv("MODEL_SERVER_HOME"))
+                    .thenReturn(TRUSTED.toAbsolutePath().toString());
+            Assert.assertEquals(
+                    ConfigManager.getModelServerHome(), TRUSTED.toAbsolutePath().toString());
+        }
+    }
+
+    @Test
+    void testTemplateParameterCannotAddModels() throws IOException, BadWorkflowException {
+        Map<String, String> replacements = new HashMap<>();
+        replacements.put("adapter", "a");
+        replacements.put("url", "https://example.com/adapter");
+        replacements.put(
+                "model",
+                "x\", \"evil\": {\"url\": \"y\", \"arguments\": {\"translatorFactory\": \"z\"}},"
+                        + " \"pad\": \"");
+        try (MockedStatic<Utils> mocked = mockUtils()) {
+            stubEnv(mocked, "true", UNTRUSTED.toString());
+            Map<String, ?> wpcs =
+                    WorkflowTemplates.template("adapter", replacements).toWorkflow().getWpcMap();
+            Assert.assertEquals(wpcs.keySet(), java.util.Set.of("m"));
+        }
+    }
+
+    @Test
+    void testTemplateEscaping() {
+        try (MockedStatic<Utils> mocked = mockUtils()) {
+            stubEnv(mocked, "true", UNTRUSTED.toString());
+            Assert.assertEquals(
+                    ConfigManager.escapeTemplateValue("json", "a\"b\\c\n"), "a\\\"b\\\\c\\n");
+            Assert.assertEquals(
+                    ConfigManager.escapeTemplateValue("yaml", "s3://b/k-1.tar"), "s3://b/k-1.tar");
+            Assert.expectThrows(
+                    IllegalConfigurationException.class,
+                    () -> ConfigManager.escapeTemplateValue("yaml", "a\nb: c"));
+        }
+        try (MockedStatic<Utils> mocked = mockUtils()) {
+            stubEnv(mocked, null, UNTRUSTED.toString());
+            Assert.assertEquals(ConfigManager.escapeTemplateValue("json", "a\"b"), "a\"b");
+        }
+    }
+
+    private static Path createLink(Path link, Path target) throws IOException {
+        try {
+            return Files.createSymbolicLink(link, target);
+        } catch (IOException | UnsupportedOperationException e) {
+            throw new SkipException("symbolic links are not available", e);
         }
     }
 

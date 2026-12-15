@@ -21,6 +21,8 @@ import ai.djl.util.NeuronUtils;
 import ai.djl.util.Utils;
 import ai.djl.util.cuda.CudaUtils;
 
+import com.google.gson.JsonPrimitive;
+
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
@@ -55,9 +57,14 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /** A class that hold configuration information. */
 public final class ConfigManager {
+
+    // Characters that can end a value or start new structure in a YAML template.
+    private static final Pattern UNSAFE_TEMPLATE_VALUE =
+            Pattern.compile("[\\p{Cntrl}\"'\\\\{}\\[\\]#&*!|>%@`]|: ");
 
     private static final String INFERENCE_ADDRESS = "inference_address";
     private static final String MANAGEMENT_ADDRESS = "management_address";
@@ -286,6 +293,7 @@ public final class ConfigManager {
             home = System.getProperty("MODEL_SERVER_HOME");
             if (home == null) {
                 home = getCanonicalPath(".");
+                checkDependencyFolderTrusted(home);
                 return home;
             }
         }
@@ -295,7 +303,28 @@ public final class ConfigManager {
             throw new IllegalArgumentException("Model server home not exist: " + home);
         }
         home = getCanonicalPath(dir);
+        checkDependencyFolderTrusted(home);
         return home;
+    }
+
+    /**
+     * In SageMaker Secure Mode, refuses a model server home whose {@code deps} folder overlaps an
+     * untrusted channel.
+     *
+     * <p>The jars in {@code deps} are put on the class loader and their service providers are
+     * instantiated at startup, before {@link #init(Arguments)} runs and before the Secure Mode
+     * plugin checks any model.
+     *
+     * @param home the model server home
+     */
+    private static void checkDependencyFolderTrusted(String home) {
+        if (isSecureMode() && overlapsUntrustedChannel(Paths.get(home, "deps"))) {
+            throw new IllegalConfigurationException(
+                    "Model server home "
+                            + home
+                            + " has a deps folder that overlaps an untrusted channel, which is"
+                            + " prohibited in Secure Mode.");
+        }
     }
 
     /**
@@ -425,6 +454,55 @@ public final class ConfigManager {
                                 + " Mode.");
             }
         }
+    }
+
+    /**
+     * In SageMaker Secure Mode, refuses a plugin jar whose real path is inside an untrusted
+     * channel.
+     *
+     * <p>A plugin folder can be trusted while a file in it is a symbolic link to a jar in an
+     * untrusted channel, and the class loader follows the link.
+     *
+     * @param jar the plugin jar to check
+     */
+    public static void checkPluginJarTrusted(Path jar) {
+        if (isSecureMode() && overlapsUntrustedChannel(jar)) {
+            throw new IllegalConfigurationException(
+                    "Plugin jar "
+                            + jar
+                            + " resolves to an untrusted channel, which is prohibited in Secure"
+                            + " Mode.");
+        }
+    }
+
+    /**
+     * In SageMaker Secure Mode, makes a workflow template parameter safe to insert into a template
+     * by text replacement.
+     *
+     * <p>A request parameter such as {@code model} is substituted into the template text before it
+     * is parsed. Unescaped, a value with a quote could add models or arguments to the workflow,
+     * outside the properties that the Secure Mode plugin checks. A JSON template gets the value as
+     * the content of a JSON string. For other formats, which have no single escape rule, a value
+     * with a character that can change the structure is refused.
+     *
+     * @param type the template file type, such as {@code json} or {@code yaml}
+     * @param value the replacement value
+     * @return the value to insert into the template
+     */
+    public static String escapeTemplateValue(String type, String value) {
+        if (!isSecureMode()) {
+            return value;
+        }
+        if ("json".equalsIgnoreCase(type)) {
+            String quoted = new JsonPrimitive(value).toString();
+            return quoted.substring(1, quoted.length() - 1);
+        }
+        if (UNSAFE_TEMPLATE_VALUE.matcher(value).find()) {
+            throw new IllegalConfigurationException(
+                    "Workflow template parameter contains characters that are prohibited in"
+                            + " Secure Mode.");
+        }
+        return value;
     }
 
     /**

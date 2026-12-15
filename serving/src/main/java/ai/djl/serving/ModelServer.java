@@ -119,6 +119,9 @@ public class ModelServer {
                 return;
             }
 
+            // In Secure Mode this refuses a server home that puts "deps" in an untrusted channel
+            // before initialize() loads the jars in it.
+            ConfigManager.getModelServerHome();
             DependencyManager.getInstance().initialize();
 
             ConfigManager.init(arguments);
