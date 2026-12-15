@@ -416,6 +416,69 @@ public class ManagementOriginHandlerTest {
         assertAllowed(req);
     }
 
+    @Test
+    public void testManagementConnectorInvokePathForeignHostBlocked() {
+        // A dedicated MANAGEMENT connector installs no inference handler, so an inference-looking
+        // path still reaches a management operation (version deletion) and must be host-checked.
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.DELETE, "/models/mymodel/1/invoke", "attacker.example:8080");
+        assertBlocked(
+                req,
+                HttpResponseStatus.FORBIDDEN.code(),
+                new ManagementOriginHandler(false, false));
+    }
+
+    @Test
+    public void testManagementConnectorInvokePathCrossOriginBlocked() {
+        FullHttpRequest req =
+                requestWithHost(HttpMethod.DELETE, "/models/mymodel/1/invoke", "localhost:8080");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
+        assertBlocked(
+                req,
+                HttpResponseStatus.FORBIDDEN.code(),
+                new ManagementOriginHandler(false, false));
+    }
+
+    @Test
+    public void testBothConnectorInvokePathStillExempt() {
+        // On a BOTH connector the inference handler serves the invoke path, so it stays exempt.
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.DELETE, "/models/mymodel/1/invoke", "attacker.example:8080");
+        assertAllowed(req, new ManagementOriginHandler(false, true));
+    }
+
+    @Test
+    public void testMalformedPathRejected() {
+        // Decoding a malformed percent-encoded path must return 400 and release the request rather
+        // than letting the exception escape the handler and drop the connection.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/models/%zz", "localhost:8080");
+        assertBlocked(req, HttpResponseStatus.BAD_REQUEST.code());
+    }
+
+    @Test
+    public void testConfiguredUnderscoreHostAllowed() throws ReflectiveOperationException {
+        // Connector accepts a configured name with an underscore, so the host check must too.
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_address", "http://model_server:8080");
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.POST, "/models?url=s3://bucket/model", "model_server:8080");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testConfiguredUnixAddressContributesNoHost() throws ReflectiveOperationException {
+        // A hostless unix: address must not break handler construction nor allow a foreign host.
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_address", "unix:/tmp/djl.sock");
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.POST, "/models?url=s3://bucket/model", "attacker.example:8080");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
     private static FullHttpRequest requestWithHost(HttpMethod method, String uri, String host) {
         FullHttpRequest req = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, uri);
         req.headers().set(HttpHeaderNames.HOST, host);
@@ -439,7 +502,12 @@ public class ManagementOriginHandlerTest {
     }
 
     private static void assertBlocked(FullHttpRequest req, int expectedCode) {
-        EmbeddedChannel channel = new EmbeddedChannel(new ManagementOriginHandler(false));
+        assertBlocked(req, expectedCode, new ManagementOriginHandler(false));
+    }
+
+    private static void assertBlocked(
+            FullHttpRequest req, int expectedCode, ManagementOriginHandler handler) {
+        EmbeddedChannel channel = new EmbeddedChannel(handler);
         channel.writeInbound(req);
         FullHttpResponse resp = channel.readOutbound();
         Assert.assertNotNull(resp, "Expected a rejection response");
@@ -450,7 +518,11 @@ public class ManagementOriginHandlerTest {
     }
 
     private static void assertAllowed(FullHttpRequest req) {
-        EmbeddedChannel channel = new EmbeddedChannel(new ManagementOriginHandler(false));
+        assertAllowed(req, new ManagementOriginHandler(false));
+    }
+
+    private static void assertAllowed(FullHttpRequest req, ManagementOriginHandler handler) {
+        EmbeddedChannel channel = new EmbeddedChannel(handler);
         channel.writeInbound(req);
         Assert.assertNull(channel.readOutbound(), "Expected no rejection response");
         Object forwarded = channel.readInbound();

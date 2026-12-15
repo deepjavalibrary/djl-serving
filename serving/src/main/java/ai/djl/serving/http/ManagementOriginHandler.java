@@ -57,7 +57,9 @@ import java.util.Set;
  *       management_address} and {@code inference_address} are accepted automatically. Any other
  *       host name, or a missing {@code Host} header, is rejected with {@code 403}. Inference routes
  *       ({@code /ping}, {@code /invocations}, {@code /predictions/*}, {@code /models/{m}/invoke},
- *       {@code /v1/chat/completions}, ...) are never inspected.
+ *       {@code /v1/chat/completions}, ...) are never inspected on a connector that serves them (a
+ *       {@code BOTH} connector); on a dedicated {@code MANAGEMENT} connector there is no inference
+ *       handler, so such a path reaches a management operation and stays protected.
  *   <li><b>Origin check</b> ({@code management_origin_check}, default {@code true}): the {@code
  *       Origin} and {@code Sec-Fetch-Site} headers of state-changing requests are inspected. A
  *       request is state changing when it uses a mutating method ({@code POST}, {@code PUT}, {@code
@@ -78,6 +80,7 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     private static final String CONSOLE_API_PREFIX = "/console/api/";
 
     private boolean ssl;
+    private boolean inferenceExempt;
     private boolean originCheckEnabled;
     private boolean hostCheckEnabled;
     private boolean requireCustomHeader;
@@ -90,13 +93,29 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     private InferenceRequestHandler inferenceHandler;
 
     /**
-     * Constructs a {@code ManagementOriginHandler}.
+     * Constructs a {@code ManagementOriginHandler} that exempts inference routes, as on a {@code
+     * BOTH} connector where the inference handler serves them.
      *
      * @param ssl {@code true} if the connector terminates TLS, used to infer the default port of
      *     the request when the {@code Host} header omits it
      */
     public ManagementOriginHandler(boolean ssl) {
+        this(ssl, true);
+    }
+
+    /**
+     * Constructs a {@code ManagementOriginHandler}.
+     *
+     * @param ssl {@code true} if the connector terminates TLS, used to infer the default port of
+     *     the request when the {@code Host} header omits it
+     * @param inferenceExempt {@code true} if this connector serves inference routes (a {@code BOTH}
+     *     connector) and they must stay exempt. On a dedicated {@code MANAGEMENT} connector there
+     *     is no inference handler, so an inference-looking path still reaches a management
+     *     operation and must not be exempted from the checks
+     */
+    public ManagementOriginHandler(boolean ssl, boolean inferenceExempt) {
         this.ssl = ssl;
+        this.inferenceExempt = inferenceExempt;
         ConfigManager config = ConfigManager.getInstance();
         this.originCheckEnabled = config.isManagementOriginCheckEnabled();
         this.hostCheckEnabled = config.isManagementHostCheckEnabled();
@@ -138,7 +157,18 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
             return;
         }
 
-        if (!isStateChanging(req)) {
+        boolean stateChanging;
+        try {
+            stateChanging = isStateChanging(req);
+        } catch (IllegalArgumentException e) {
+            // Decoding a malformed percent-encoded path (for example /models/%zz) throws. Answer
+            // with 400 through reject(), which releases the aggregated request, rather than letting
+            // the exception escape channelRead, drop the connection and leak the request buffer.
+            logger.debug("Rejecting management request with malformed path {}", req.uri(), e);
+            reject(ctx, msg, HttpResponseStatus.BAD_REQUEST, "Request path could not be decoded.");
+            return;
+        }
+        if (!stateChanging) {
             // Read-only request: it has passed the host check and needs no origin inspection.
             ctx.fireChannelRead(msg);
             return;
@@ -203,11 +233,14 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     }
 
     private boolean isProtectedRoute(FullHttpRequest req) {
-        if (isInferenceRoute(req)) {
+        if (inferenceExempt && isInferenceRoute(req)) {
             // On the BOTH connector the inference handler precedes the management handlers in the
             // pipeline, so it serves these routes for every method, including OPTIONS preflights.
             // They are never a management operation and must stay exempt so that an inference
-            // preflight is treated the same as the inference request it precedes.
+            // preflight is treated the same as the inference request it precedes. On a dedicated
+            // MANAGEMENT connector there is no inference handler, so an inference-looking path such
+            // as DELETE /models/{m}/{v}/invoke still reaches a management operation and must be
+            // checked rather than exempted.
             return false;
         }
         return isManagementRoute(req) || isConsoleApiRoute(req);
@@ -435,17 +468,36 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         if (address == null || address.isBlank()) {
             return;
         }
-        try {
-            String host = new URI(address.trim()).getHost();
-            if (host != null && !host.isEmpty()) {
-                // URI.getHost keeps the brackets on an IPv6 literal; strip them for comparison.
-                if (host.startsWith("[") && host.endsWith("]")) {
-                    host = host.substring(1, host.length() - 1);
-                }
-                set.add(host.toLowerCase(Locale.ROOT));
-            }
-        } catch (URISyntaxException e) {
-            logger.debug("Ignoring unparseable server address {}", address, e);
+        String host = extractConfiguredHost(address.trim());
+        if (host != null && !host.isEmpty()) {
+            set.add(host.toLowerCase(Locale.ROOT));
         }
+    }
+
+    /**
+     * Extracts the host of a configured server address the way {@link
+     * ai.djl.serving.util.Connector} parses it, so a configured authority is recognised even when
+     * it is not a strictly valid {@link URI} host, such as a name containing an underscore ({@code
+     * http://model_server:8080}) for which {@link URI#getHost()} returns {@code null}. A hostless
+     * address, such as a {@code unix:} domain socket, yields {@code null} and contributes no
+     * allowed host.
+     *
+     * @param address the configured server address
+     * @return the bare host name, or {@code null} if the address carries none
+     */
+    private static String extractConfiguredHost(String address) {
+        int scheme = address.indexOf("://");
+        if (scheme < 0) {
+            return null;
+        }
+        String authority = address.substring(scheme + 3);
+        int slash = authority.indexOf('/');
+        if (slash >= 0) {
+            authority = authority.substring(0, slash);
+        }
+        if (authority.isEmpty()) {
+            return null;
+        }
+        return extractHostName(authority);
     }
 }

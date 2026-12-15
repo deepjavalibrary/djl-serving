@@ -71,7 +71,8 @@ public class ServerInitializer extends ChannelInitializer<Channel> {
         pipeline.addLast("aggregator", new HttpObjectAggregator(maxRequestSize, true));
         switch (connectorType) {
             case MANAGEMENT:
-                pipeline.addLast("management-origin", new ManagementOriginHandler(sslCtx != null));
+                pipeline.addLast(
+                        "management-origin", new ManagementOriginHandler(sslCtx != null, false));
                 pipeline.addLast(new ConfigurableHttpRequestHandler(pluginManager));
                 pipeline.addLast("management", new ManagementRequestHandler());
                 pipeline.addLast("management-adapter", new AdapterManagementRequestHandler());
@@ -84,7 +85,8 @@ public class ServerInitializer extends ChannelInitializer<Channel> {
                 break;
             case BOTH:
             default:
-                pipeline.addLast("management-origin", new ManagementOriginHandler(sslCtx != null));
+                pipeline.addLast(
+                        "management-origin", new ManagementOriginHandler(sslCtx != null, true));
                 pipeline.addLast(new ConfigurableHttpRequestHandler(pluginManager));
                 pipeline.addLast("inference", new InferenceRequestHandler());
                 pipeline.addLast("management", new ManagementRequestHandler());
