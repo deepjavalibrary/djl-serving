@@ -242,18 +242,58 @@ public class ManagementOriginHandlerTest {
     }
 
     @Test
-    public void testForeignHostOnManagementRouteBlocked() {
+    public void testForeignHostWithBrowserMarkerBlocked() {
+        // A browser request (carries a Sec-Fetch marker) with an attacker-controlled host must be
+        // rejected by the host check.
         FullHttpRequest req =
                 requestWithHost(
                         HttpMethod.POST, "/models?url=s3://bucket/model", "attacker.example:8080");
+        req.headers().set("Sec-Fetch-Site", "same-origin");
         assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
     }
 
     @Test
-    public void testMissingHostOnManagementRouteBlocked() {
+    public void testForeignHostSecFetchModeMarkerBlocked() {
+        // Any Sec-Fetch-* header, not only Sec-Fetch-Site, marks a browser context.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/models", "attacker.example:8080");
+        req.headers().set("Sec-Fetch-Mode", "cors");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testForeignHostNoBrowserMarkerAllowed() {
+        // A server-to-server caller (no Origin, no Sec-Fetch-*) reaching the server by a DNS name
+        // is not a browser and is left alone by the host check.
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.POST, "/models?url=s3://bucket/model", "djl-serving:8080");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testMetricsScrapeForeignHostAllowed() {
+        // A metrics scrape of GET /metrics with a DNS Host and no browser marker must succeed.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/metrics", "djl-serving:8080");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testMissingHostNoBrowserMarkerAllowed() {
+        // No Host and no browser marker: a server-to-server caller, left alone by the host check.
         FullHttpRequest req =
                 new DefaultFullHttpRequest(
                         HttpVersion.HTTP_1_1, HttpMethod.POST, "/models?url=s3://bucket/model");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testMissingHostWithBrowserMarkerBlocked() {
+        // A browser always sends Host; a browser-marked request without one is anomalous and is
+        // rejected.
+        FullHttpRequest req =
+                new DefaultFullHttpRequest(
+                        HttpVersion.HTTP_1_1, HttpMethod.POST, "/models?url=s3://bucket/model");
+        req.headers().set("Sec-Fetch-Site", "same-origin");
         assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
     }
 
@@ -419,10 +459,12 @@ public class ManagementOriginHandlerTest {
     @Test
     public void testManagementConnectorInvokePathForeignHostBlocked() {
         // A dedicated MANAGEMENT connector installs no inference handler, so an inference-looking
-        // path still reaches a management operation (version deletion) and must be host-checked.
+        // path still reaches a management operation (version deletion). A browser-marked request
+        // with a foreign host must be host-checked.
         FullHttpRequest req =
                 requestWithHost(
                         HttpMethod.DELETE, "/models/mymodel/1/invoke", "attacker.example:8080");
+        req.headers().set("Sec-Fetch-Site", "same-origin");
         assertBlocked(
                 req,
                 HttpResponseStatus.FORBIDDEN.code(),
@@ -479,19 +521,23 @@ public class ManagementOriginHandlerTest {
 
     @Test
     public void testConfiguredUnixAddressContributesNoHost() throws ReflectiveOperationException {
-        // A hostless unix: address must not break handler construction nor allow a foreign host.
+        // A hostless unix: address must not break handler construction nor allow a foreign host. A
+        // browser-marked request with a foreign host is still rejected.
         ConfigManagerTest.setConfiguration(
                 ConfigManager.getInstance(), "management_address", "unix:/tmp/djl.sock");
         FullHttpRequest req =
                 requestWithHost(
                         HttpMethod.POST, "/models?url=s3://bucket/model", "attacker.example:8080");
+        req.headers().set("Sec-Fetch-Site", "same-origin");
         assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
     }
 
     @Test
     public void testPluginsForeignHostBlocked() {
-        // The plugin listing is a read, allowed by the origin check, but still host-checked.
+        // The plugin listing is a read, allowed by the origin check, but a browser-marked request
+        // is still host-checked.
         FullHttpRequest req = requestWithHost(HttpMethod.GET, "/plugins", "attacker.example:8080");
+        req.headers().set(HttpHeaderNames.ORIGIN, FOREIGN_ORIGIN);
         assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
     }
 

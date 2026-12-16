@@ -50,17 +50,19 @@ import java.util.Set;
  *
  * <ul>
  *   <li><b>Host check</b> ({@code management_host_check}, default {@code true}): the {@code Host}
- *       header of every request to a management route, a console API route ({@code /console/api/*})
- *       or the plugin listing route ({@code /plugins}) is inspected, regardless of method. Loopback
- *       names ({@code localhost}), IP literals (IPv4 and bracketed or bare IPv6, any address) and
- *       host names listed in {@code management_allowed_hosts} are accepted; the host names of the
- *       configured {@code management_address} and {@code inference_address} are accepted
- *       automatically. Any other host name, or a missing {@code Host} header, is rejected with
- *       {@code 403}. Inference routes ({@code /ping}, {@code /invocations}, {@code /predictions/*},
- *       {@code /models/{m}/invoke}, {@code /v1/chat/completions}, ...) are never inspected on a
- *       connector that serves them (a {@code BOTH} connector); on a dedicated {@code MANAGEMENT}
- *       connector there is no inference handler, so such a path reaches a management operation and
- *       stays protected.
+ *       header of a request to a management route, a console API route ({@code /console/api/*}) or
+ *       the plugin listing route ({@code /plugins}) that carries a browser marker (an {@code
+ *       Origin} or a {@code Sec-Fetch-*} header) is inspected, regardless of method. A
+ *       server-to-server caller that sends no such marker is not a browser and is left alone, so a
+ *       deployment reached by a DNS name keeps working. Loopback names ({@code localhost}), IP
+ *       literals (IPv4 and bracketed or bare IPv6, any address) and host names listed in {@code
+ *       management_allowed_hosts} are accepted; the host names of the configured {@code
+ *       management_address} and {@code inference_address} are accepted automatically. Any other
+ *       host name, or a missing {@code Host} header, is rejected with {@code 403}. Inference routes
+ *       ({@code /ping}, {@code /invocations}, {@code /predictions/*}, {@code /models/{m}/invoke},
+ *       {@code /v1/chat/completions}, ...) are never inspected on a connector that serves them (a
+ *       {@code BOTH} connector); on a dedicated {@code MANAGEMENT} connector there is no inference
+ *       handler, so such a path reaches a management operation and stays protected.
  *   <li><b>Origin check</b> ({@code management_origin_check}, default {@code true}): the {@code
  *       Origin} and {@code Sec-Fetch-Site} headers of state-changing requests are inspected. A
  *       request is state changing when it uses a mutating method ({@code POST}, {@code PUT}, {@code
@@ -78,6 +80,7 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     private static final Logger logger = LoggerFactory.getLogger(ManagementOriginHandler.class);
 
     private static final String SEC_FETCH_SITE = "Sec-Fetch-Site";
+    private static final String SEC_FETCH_PREFIX = "sec-fetch-";
     private static final String CONSOLE_API_PREFIX = "/console/api/";
     private static final String PLUGINS_PATH_SEGMENT = "plugins";
 
@@ -161,8 +164,14 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
         HttpHeaders headers = req.headers();
 
         // The host check guards every method on a protected route: a rebound page can both drive a
-        // state change and read a response, so reads are inspected too.
-        if (hostCheckEnabled && !isAllowedHost(headers.get(HttpHeaderNames.HOST))) {
+        // state change and read a response, so reads are inspected too. Only requests that carry a
+        // browser marker (an Origin or a Sec-Fetch-* header) are inspected: a browser always sends
+        // one on such a request, while a server-to-server caller (SageMaker, the CLI, SDKs, curl, a
+        // metrics scraper) sends none and may legitimately reach the server by a DNS name that is
+        // not in the allow list.
+        if (hostCheckEnabled
+                && hasBrowserMarker(headers)
+                && !isAllowedHost(headers.get(HttpHeaderNames.HOST))) {
             reject(
                     ctx,
                     msg,
@@ -372,6 +381,24 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     }
 
     /**
+     * Returns whether the request carries a browser marker: an {@code Origin} or any {@code
+     * Sec-Fetch-*} header. A browser sets one of these on the requests a cross-site page can drive;
+     * a server-to-server caller (SageMaker, the CLI, SDKs, {@code curl}, a metrics scraper) sets
+     * none.
+     */
+    private static boolean hasBrowserMarker(HttpHeaders headers) {
+        if (headers.contains(HttpHeaderNames.ORIGIN)) {
+            return true;
+        }
+        for (String name : headers.names()) {
+            if (name.regionMatches(true, 0, SEC_FETCH_PREFIX, 0, SEC_FETCH_PREFIX.length())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Returns whether the supplied {@code Host} header value is accepted.
      *
      * <p>Loopback names, IP literals of any address (IPv4 and IPv6, bracketed or bare) and the
@@ -429,7 +456,18 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     private void reject(
             ChannelHandlerContext ctx, Object msg, HttpResponseStatus status, String message) {
         try {
-            logger.info("Blocked management request: {}", message);
+            if (msg instanceof FullHttpRequest) {
+                FullHttpRequest req = (FullHttpRequest) msg;
+                // Log the method and path, but not the query string or any header value, which can
+                // carry a model URL or other caller-supplied data.
+                logger.info(
+                        "Blocked management request {} {}: {}",
+                        req.method(),
+                        path(req.uri()),
+                        message);
+            } else {
+                logger.info("Blocked management request: {}", message);
+            }
             ErrorResponse error = new ErrorResponse(status.code(), status.reasonPhrase(), message);
             NettyUtils.sendJsonResponse(ctx, error, status);
         } finally {
