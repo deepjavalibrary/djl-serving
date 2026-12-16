@@ -11,6 +11,11 @@ on:
       - "**.css"
   workflow_dispatch:
 
+# Build against the released 0.36.0 artifacts. Without the staging property the build asks for
+# 0.36.0-SNAPSHOT, which Sonatype deleted once it was more than 90 days old.
+env:
+  ORG_GRADLE_PROJECT_staging: "true"
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}

@@ -12,8 +12,11 @@ repositories {
     maven("https://central.sonatype.com/repository/maven-snapshots/")
 }
 
+// With -Pstaging, use the released DJL version, like the main build does.
+val djlVersion = libs.versions.djl.get() + if (project.hasProperty("staging")) "" else "-SNAPSHOT"
+
 dependencies {
-    implementation(platform("ai.djl:bom:${libs.versions.djl.get()}-SNAPSHOT"))
+    implementation(platform("ai.djl:bom:${djlVersion}"))
     implementation("ai.djl:api")
     implementation(libs.slf4j.api)
 
