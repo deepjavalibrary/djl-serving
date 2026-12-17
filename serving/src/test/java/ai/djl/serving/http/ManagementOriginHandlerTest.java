@@ -217,6 +217,9 @@ public class ManagementOriginHandlerTest {
                 new String[] {"localhost:8080", "127.0.0.1:8080", "10.1.2.3:8080", "[::1]:8080"}) {
             FullHttpRequest req =
                     requestWithHost(HttpMethod.POST, "/models?url=s3://bucket/model", host);
+            // A browser marker is required for the host check to run, so set one; otherwise the
+            // request short-circuits and the test would pass without exercising isAllowedHost.
+            req.headers().set("Sec-Fetch-Site", "same-origin");
             assertAllowed(req);
         }
     }
@@ -228,6 +231,9 @@ public class ManagementOriginHandlerTest {
         FullHttpRequest req =
                 requestWithHost(
                         HttpMethod.POST, "/models?url=s3://bucket/model", "myhost.internal:8080");
+        // A browser marker is required for the host check to run, so the allow-list entry is
+        // actually exercised rather than short-circuited.
+        req.headers().set("Sec-Fetch-Site", "same-origin");
         assertAllowed(req);
     }
 
@@ -238,6 +244,9 @@ public class ManagementOriginHandlerTest {
         FullHttpRequest req =
                 requestWithHost(
                         HttpMethod.POST, "/models?url=s3://bucket/model", "attacker.example:8080");
+        // Carry a browser marker so the request would reach the host check when enabled; with the
+        // flag off it is allowed, which pins that the flag is honored.
+        req.headers().set("Sec-Fetch-Site", "same-origin");
         assertAllowed(req);
     }
 
