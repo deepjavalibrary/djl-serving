@@ -50,19 +50,22 @@ import java.util.Set;
  *
  * <ul>
  *   <li><b>Host check</b> ({@code management_host_check}, default {@code true}): the {@code Host}
- *       header of a request to a management route, a console API route ({@code /console/api/*}) or
- *       the plugin listing route ({@code /plugins}) that carries a browser marker (an {@code
- *       Origin} or a {@code Sec-Fetch-*} header) is inspected, regardless of method. A
- *       server-to-server caller that sends no such marker is not a browser and is left alone, so a
- *       deployment reached by a DNS name keeps working. Loopback names ({@code localhost}), IP
- *       literals (IPv4 and bracketed or bare IPv6, any address) and host names listed in {@code
+ *       header of every request to a management route, a console API route ({@code /console/api/*})
+ *       or the plugin listing route ({@code /plugins}) is inspected, regardless of method and
+ *       whether or not the request carries a browser marker, because a plain-http page whose host
+ *       name re-resolves to the server can drive same-origin requests that send no {@code Origin}
+ *       and no {@code Sec-Fetch-*} header. Loopback names ({@code localhost}), IP literals (IPv4
+ *       and bracketed or bare IPv6, any address) and host names listed in {@code
  *       management_allowed_hosts} are accepted; the host names of the configured {@code
  *       management_address} and {@code inference_address} are accepted automatically. Any other
- *       host name, or a missing {@code Host} header, is rejected with {@code 403}. Inference routes
- *       ({@code /ping}, {@code /invocations}, {@code /predictions/*}, {@code /models/{m}/invoke},
- *       {@code /v1/chat/completions}, ...) are never inspected on a connector that serves them (a
- *       {@code BOTH} connector); on a dedicated {@code MANAGEMENT} connector there is no inference
- *       handler, so such a path reaches a management operation and stays protected.
+ *       host name, or a missing {@code Host} header, is rejected with {@code 403}, so a deployment
+ *       reached by a DNS name must list that name in {@code management_allowed_hosts}. Inference
+ *       routes ({@code /ping}, {@code /invocations}, {@code /predictions/*}, {@code
+ *       /models/{m}/invoke}, {@code /v1/chat/completions}, ...) are never inspected on a connector
+ *       that serves them (a {@code BOTH} connector); on a dedicated {@code MANAGEMENT} connector
+ *       there is no inference handler, so such a path reaches a management operation and stays
+ *       protected. The default is {@code false} instead of {@code true} in a SageMaker multi-model
+ *       endpoint container (see {@link ConfigManager}).
  *   <li><b>Origin check</b> ({@code management_origin_check}, default {@code true}): the {@code
  *       Origin} and {@code Sec-Fetch-Site} headers of state-changing requests are inspected. A
  *       request is state changing when it uses a mutating method ({@code POST}, {@code PUT}, {@code
@@ -80,7 +83,6 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
     private static final Logger logger = LoggerFactory.getLogger(ManagementOriginHandler.class);
 
     private static final String SEC_FETCH_SITE = "Sec-Fetch-Site";
-    private static final String SEC_FETCH_PREFIX = "sec-fetch-";
     private static final String CONSOLE_API_PREFIX = "/console/api/";
     private static final String PLUGINS_PATH_SEGMENT = "plugins";
 
@@ -163,15 +165,14 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
 
         HttpHeaders headers = req.headers();
 
-        // The host check guards every method on a protected route: a rebound page can both drive a
-        // state change and read a response, so reads are inspected too. Only requests that carry a
-        // browser marker (an Origin or a Sec-Fetch-* header) are inspected: a browser always sends
-        // one on such a request, while a server-to-server caller (SageMaker, the CLI, SDKs, curl, a
-        // metrics scraper) sends none and may legitimately reach the server by a DNS name that is
-        // not in the allow list.
-        if (hostCheckEnabled
-                && hasBrowserMarker(headers)
-                && !isAllowedHost(headers.get(HttpHeaderNames.HOST))) {
+        // The host check guards every method on a protected route, with no exception for a request
+        // that carries no browser marker: a plain-http page whose host name re-resolves to the
+        // server can drive same-origin requests that carry neither an Origin nor a Sec-Fetch-*
+        // header, so inspecting only marked requests would skip exactly the request this check
+        // exists for. A server-to-server caller reached by a DNS name that is not a loopback name
+        // or an IP literal must therefore be listed in management_allowed_hosts (or the check
+        // turned off) to be accepted.
+        if (hostCheckEnabled && !isAllowedHost(headers.get(HttpHeaderNames.HOST))) {
             reject(
                     ctx,
                     msg,
@@ -378,24 +379,6 @@ public final class ManagementOriginHandler extends ChannelInboundHandlerAdapter 
             }
         }
         return originHost.equalsIgnoreCase(hostName) && originPort == hostPort;
-    }
-
-    /**
-     * Returns whether the request carries a browser marker: an {@code Origin} or any {@code
-     * Sec-Fetch-*} header. A browser sets one of these on the requests a cross-site page can drive;
-     * a server-to-server caller (SageMaker, the CLI, SDKs, {@code curl}, a metrics scraper) sets
-     * none.
-     */
-    private static boolean hasBrowserMarker(HttpHeaders headers) {
-        if (headers.contains(HttpHeaderNames.ORIGIN)) {
-            return true;
-        }
-        for (String name : headers.names()) {
-            if (name.regionMatches(true, 0, SEC_FETCH_PREFIX, 0, SEC_FETCH_PREFIX.length())) {
-                return true;
-            }
-        }
-        return false;
     }
 
     /**

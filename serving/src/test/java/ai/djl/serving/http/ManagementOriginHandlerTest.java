@@ -217,8 +217,8 @@ public class ManagementOriginHandlerTest {
                 new String[] {"localhost:8080", "127.0.0.1:8080", "10.1.2.3:8080", "[::1]:8080"}) {
             FullHttpRequest req =
                     requestWithHost(HttpMethod.POST, "/models?url=s3://bucket/model", host);
-            // A browser marker is required for the host check to run, so set one; otherwise the
-            // request short-circuits and the test would pass without exercising isAllowedHost.
+            // Keep a Sec-Fetch-Site variant so the matcher is exercised on a browser-marked
+            // request too; with the gate removed the check runs regardless of the marker.
             req.headers().set("Sec-Fetch-Site", "same-origin");
             assertAllowed(req);
         }
@@ -231,8 +231,8 @@ public class ManagementOriginHandlerTest {
         FullHttpRequest req =
                 requestWithHost(
                         HttpMethod.POST, "/models?url=s3://bucket/model", "myhost.internal:8080");
-        // A browser marker is required for the host check to run, so the allow-list entry is
-        // actually exercised rather than short-circuited.
+        // Keep a Sec-Fetch-Site variant so the allow-list entry is exercised on a browser-marked
+        // request too.
         req.headers().set("Sec-Fetch-Site", "same-origin");
         assertAllowed(req);
     }
@@ -244,8 +244,8 @@ public class ManagementOriginHandlerTest {
         FullHttpRequest req =
                 requestWithHost(
                         HttpMethod.POST, "/models?url=s3://bucket/model", "attacker.example:8080");
-        // Carry a browser marker so the request would reach the host check when enabled; with the
-        // flag off it is allowed, which pins that the flag is honored.
+        // Carry a Sec-Fetch-Site marker as a browser-marked variant; with the flag off a foreign
+        // host is allowed, which pins that the flag is honored.
         req.headers().set("Sec-Fetch-Site", "same-origin");
         assertAllowed(req);
     }
@@ -270,9 +270,22 @@ public class ManagementOriginHandlerTest {
     }
 
     @Test
-    public void testForeignHostNoBrowserMarkerAllowed() {
-        // A server-to-server caller (no Origin, no Sec-Fetch-*) reaching the server by a DNS name
-        // is not a browser and is left alone by the host check.
+    public void testDnsNamedServerToServerBlockedByDefault() {
+        // A server-to-server caller reaching the server by a DNS name that is not allowlisted sends
+        // no browser headers, yet must be rejected by default: the same no-header same-origin shape
+        // is exactly what a rebound page produces, so it can no longer be waved through.
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.POST, "/models?url=s3://bucket/model", "djl-serving:8080");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testDnsNamedServerToServerAllowedWhenAllowlisted()
+            throws ReflectiveOperationException {
+        // The deployment opts the DNS name in through management_allowed_hosts.
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_allowed_hosts", "djl-serving");
         FullHttpRequest req =
                 requestWithHost(
                         HttpMethod.POST, "/models?url=s3://bucket/model", "djl-serving:8080");
@@ -280,29 +293,74 @@ public class ManagementOriginHandlerTest {
     }
 
     @Test
-    public void testMetricsScrapeForeignHostAllowed() {
-        // A metrics scrape of GET /metrics with a DNS Host and no browser marker must succeed.
-        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/metrics", "djl-serving:8080");
+    public void testDnsNamedServerToServerAllowedWhenCheckDisabled()
+            throws ReflectiveOperationException {
+        ConfigManagerTest.setConfiguration(
+                ConfigManager.getInstance(), "management_host_check", "false");
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/models", "djl-serving:8080");
         assertAllowed(req);
     }
 
     @Test
-    public void testMissingHostNoBrowserMarkerAllowed() {
-        // No Host and no browser marker: a server-to-server caller, left alone by the host check.
-        FullHttpRequest req =
-                new DefaultFullHttpRequest(
-                        HttpVersion.HTTP_1_1, HttpMethod.POST, "/models?url=s3://bucket/model");
-        assertAllowed(req);
+    public void testMetricsScrapeDnsHostBlockedByDefault() {
+        // A monitoring scrape of GET /metrics by a DNS name is rejected by default; the deployment
+        // must allowlist the name or disable the check. GET /metrics is a management route only
+        // when the engine metrics endpoint is enabled, so enable it for this case.
+        System.setProperty("SERVING_ENGINE_METRICS", "true");
+        try {
+            FullHttpRequest req = requestWithHost(HttpMethod.GET, "/metrics", "djl-serving:8080");
+            assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+        } finally {
+            System.clearProperty("SERVING_ENGINE_METRICS");
+        }
     }
 
     @Test
-    public void testMissingHostWithBrowserMarkerBlocked() {
-        // A browser always sends Host; a browser-marked request without one is anomalous and is
-        // rejected.
+    public void testReboundGetModelsNoBrowserHeadersBlocked() {
+        // The case that previously slipped through: a plain-http page whose host name re-resolves
+        // to the server drives a same-origin no-cors GET that carries no Origin and no Sec-Fetch-*
+        // header. With no browser marker to key on, the host check must still reject it.
+        FullHttpRequest req = requestWithHost(HttpMethod.GET, "/models", "attacker.example:8080");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testReboundLoggingGetNoBrowserHeadersBlocked() {
+        // Same shape against a GET route that changes state: no Origin, no Sec-Fetch-*.
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.GET, "/server/logging?level=off", "attacker.example:8080");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testForeignHostNoBrowserHeadersPostBlocked() {
+        // POST to a non-allowlisted host name with no browser headers is rejected.
+        FullHttpRequest req =
+                requestWithHost(
+                        HttpMethod.POST, "/models?url=s3://bucket/model", "attacker.example:8080");
+        assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
+    }
+
+    @Test
+    public void testLoopbackAndIpHostsNoBrowserHeadersAllowed() {
+        // Loopback names and IP literals are accepted even with no browser headers, so the matcher
+        // is exercised on the accepting path too.
+        for (String host :
+                new String[] {"localhost:8080", "127.0.0.1:8080", "10.1.2.3:8080", "[::1]:8080"}) {
+            FullHttpRequest req =
+                    requestWithHost(HttpMethod.POST, "/models?url=s3://bucket/model", host);
+            assertAllowed(req);
+        }
+    }
+
+    @Test
+    public void testMissingHostBlocked() {
+        // A missing Host header is rejected: HTTP/1.1 requires one and a well-behaved caller sends
+        // it.
         FullHttpRequest req =
                 new DefaultFullHttpRequest(
                         HttpVersion.HTTP_1_1, HttpMethod.POST, "/models?url=s3://bucket/model");
-        req.headers().set("Sec-Fetch-Site", "same-origin");
         assertBlocked(req, HttpResponseStatus.FORBIDDEN.code());
     }
 
