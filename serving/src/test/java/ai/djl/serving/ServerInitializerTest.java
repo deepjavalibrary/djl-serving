@@ -19,6 +19,7 @@ import ai.djl.serving.util.Connector;
 import io.netty.channel.local.LocalChannel;
 
 import org.apache.commons.cli.ParseException;
+import org.testng.Assert;
 import org.testng.annotations.Test;
 
 public class ServerInitializerTest {
@@ -36,5 +37,30 @@ public class ServerInitializerTest {
         initializer =
                 new ServerInitializer(null, Connector.ConnectorType.MANAGEMENT, pluginManager);
         initializer.initChannel(new LocalChannel());
+    }
+
+    @Test
+    public void testManagementOriginHandlerInstalled() throws ParseException {
+        ConfigManager.init(ConfigManagerTest.parseArguments(new String[0]));
+        FolderScanPluginManager pluginManager =
+                new FolderScanPluginManager(ConfigManager.getInstance());
+
+        for (Connector.ConnectorType type :
+                new Connector.ConnectorType[] {
+                    Connector.ConnectorType.MANAGEMENT, Connector.ConnectorType.BOTH
+                }) {
+            LocalChannel channel = new LocalChannel();
+            new ServerInitializer(null, type, pluginManager).initChannel(channel);
+            Assert.assertNotNull(
+                    channel.pipeline().get("management-origin"),
+                    "management-origin handler must be installed on the " + type + " connector");
+        }
+
+        LocalChannel inference = new LocalChannel();
+        new ServerInitializer(null, Connector.ConnectorType.INFERENCE, pluginManager)
+                .initChannel(inference);
+        Assert.assertNull(
+                inference.pipeline().get("management-origin"),
+                "management-origin handler must not be installed on the INFERENCE connector");
     }
 }

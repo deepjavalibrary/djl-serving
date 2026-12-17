@@ -191,6 +191,31 @@ log. A symbolic link at the directory, or at one above it, is not followed eithe
 could otherwise point the root at `conf`, `logs` or `deps` and serve those as static files. The
 server home itself may still be reached through a symbolic link.
 
+#### Restricting cross-origin requests to the management API
+
+The management API changes server state: it registers models and workflows (including from a URL),
+scales, updates and unregisters them, and manages adapters. When the management API shares a port
+with the inference API (the default single-port configuration, and how SageMaker runs), a web page
+in a browser that can reach that port could otherwise drive these mutations from another site. The
+following keys restrict that. The origin check (`management_origin_check`) only inspects requests
+that carry a browser `Origin` header or a `Sec-Fetch-*` header, so it does not affect
+server-to-server callers (SageMaker, the CLI, SDKs and `curl`), which send neither. The host check
+(`management_host_check`) inspects the `Host` header of every request on a protected route
+regardless of such markers, because a page whose host name resolves to the server can drive
+same-origin requests that carry none; a server-to-server caller reached by a DNS name is therefore
+subject to it and must list that name in `management_allowed_hosts`. All of them are
+`config.properties` keys and can be overridden with a `SERVING_` prefixed environment variable.
+
+| Key                                   | Type    | Default           | Description                                                                                                                                                                                                                                                             |
+|---------------------------------------|---------|-------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| management_origin_check               | boolean | `true`            | Reject state-changing requests to the management API (and the management-console API routes) when they carry a cross-origin `Origin` header, an `Origin: null`, or a `Sec-Fetch-Site` of `cross-site` / `same-site`. State-changing means a mutating method (`POST`, `PUT`, `DELETE`, `PATCH`) or a route that changes state on `GET` (`/server/logging`, `/console/api/restart`). Requests with neither header, and read-only methods, are unaffected. |
+| management_allowed_origins            | string  | empty             | Comma separated list of extra origins (for example `https://console.example.com`) that are treated as trusted in addition to the request's own origin. This list is independent of `cors_allowed_origin`: a CORS grant does not by itself authorize a management mutation from that origin.                                                                                                                   |
+| management_require_custom_header      | boolean | `false`           | When `true`, also require a custom request header on management mutations and reject those without it. Off by default because server-to-server callers do not send one.                                                                                                  |
+| management_custom_header_name         | string  | `X-DJL-Management` | The header name checked when `management_require_custom_header` is enabled.                                                                                                                                                                                             |
+| management_require_json_content_type  | boolean | `false`           | When `true`, require `Content-Type: application/json` on management mutations. Off by default because the query-string form of the management API sends no body. It also rejects a state-changing request that legitimately carries no JSON body (for example `DELETE /models/{m}`, a query-string `PUT /models/{m}?min_worker=2`, or a multipart console upload), so enable it only where every management mutation sends a JSON body. |
+| management_host_check                 | boolean | `true` (`false` when `SAGEMAKER_MULTI_MODEL=true`) | Restrict the `Host` header on every request to the management API, the management-console API routes (`/console/api/*`) and the plugin listing route (`/plugins`), for all methods and regardless of whether the request carries a browser marker. Loopback names (`localhost`), IP literals (IPv4 and IPv6, any address) and the host names of the configured `management_address` / `inference_address` are accepted; any other host name, or a missing `Host` header, is rejected with `403`. A deployment reached by a DNS name (a Kubernetes or compose service name, an EC2 private DNS name, or a monitoring scraper of `/metrics`) must list that name in `management_allowed_hosts` or those requests get `403`. Inference routes (`/ping`, `/invocations`, `/predictions/*`, `/models/{m}/invoke`, `/v1/chat/completions`, ...) are never inspected on a connector that also serves inference. The default is `true`, except `false` when the environment variable `SAGEMAKER_MULTI_MODEL` equals `true` (a SageMaker multi-model endpoint container, whose management routes are called by the hosting platform and are not reachable from a browser); an explicitly set value (here or via `SERVING_MANAGEMENT_HOST_CHECK`) always wins. |
+| management_allowed_hosts              | string  | empty             | Comma separated list of extra host names (for example `console.example.com`) accepted by the `Host` header check in addition to loopback, IP literals and the configured server addresses. Set this when the management API is reached through a DNS name.               |
+
 ### Per model settings
 
 There two type of model settings, `options` and `arguments`. options are used at model loading time,

@@ -2327,6 +2327,12 @@ public class ModelServerTest {
 
     private void request(Channel channel, HttpRequest req) throws InterruptedException {
         reset();
+        if (!req.headers().contains(HttpHeaderNames.HOST)) {
+            // Netty's HttpClientCodec does not add a Host header, so set a valid one here; the
+            // management request checks reject requests without an accepted Host. Tests that
+            // exercise the missing-Host rejection set their own request and are left untouched.
+            req.headers().set(HttpHeaderNames.HOST, "127.0.0.1");
+        }
         if (channel.isActive()) {
             channel.writeAndFlush(req).sync();
         } else {

@@ -27,6 +27,9 @@ import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.util.SelfSignedCertificate;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -62,6 +65,8 @@ import java.util.regex.Pattern;
 /** A class that hold configuration information. */
 public final class ConfigManager {
 
+    private static final Logger logger = LoggerFactory.getLogger(ConfigManager.class);
+
     // Characters that can end a value or start new structure in a YAML template.
     private static final Pattern UNSAFE_TEMPLATE_VALUE =
             Pattern.compile("[\\p{Cntrl}\"'\\\\{}\\[\\]#&*!|>%@`]|: ");
@@ -81,6 +86,16 @@ public final class ConfigManager {
     private static final String CORS_ALLOWED_ORIGIN = "cors_allowed_origin";
     private static final String CORS_ALLOWED_METHODS = "cors_allowed_methods";
     private static final String CORS_ALLOWED_HEADERS = "cors_allowed_headers";
+    private static final String MANAGEMENT_ORIGIN_CHECK = "management_origin_check";
+    private static final String MANAGEMENT_ALLOWED_ORIGINS = "management_allowed_origins";
+    private static final String MANAGEMENT_REQUIRE_CUSTOM_HEADER =
+            "management_require_custom_header";
+    private static final String MANAGEMENT_CUSTOM_HEADER_NAME = "management_custom_header_name";
+    private static final String MANAGEMENT_REQUIRE_JSON_CONTENT_TYPE =
+            "management_require_json_content_type";
+    private static final String MANAGEMENT_HOST_CHECK = "management_host_check";
+    private static final String MANAGEMENT_ALLOWED_HOSTS = "management_allowed_hosts";
+    private static final String SAGEMAKER_MULTI_MODEL_ENV = "SAGEMAKER_MULTI_MODEL";
     private static final String KEYSTORE = "keystore";
     private static final String KEYSTORE_PASS = "keystore_pass";
     private static final String KEYSTORE_TYPE = "keystore_type";
@@ -159,6 +174,13 @@ public final class ConfigManager {
         if (!prop.containsKey(REQUEST_ID_HEADER_KEY) && Ec2Utils.isSageMaker()) {
             // SageMaker populates requestId in this header
             prop.setProperty(REQUEST_ID_HEADER_KEY, "X-Amzn-SageMaker-Inference-Id");
+        }
+
+        if (prop.getProperty(MANAGEMENT_HOST_CHECK) == null
+                && "true".equalsIgnoreCase(Utils.getenv(SAGEMAKER_MULTI_MODEL_ENV))) {
+            logger.info(
+                    "management_host_check defaults to disabled because SAGEMAKER_MULTI_MODEL=true;"
+                            + " set management_host_check=true to enable it.");
         }
     }
 
@@ -406,6 +428,114 @@ public final class ConfigManager {
      */
     public String getCorsAllowedHeaders() {
         return prop.getProperty(CORS_ALLOWED_HEADERS);
+    }
+
+    /**
+     * Returns whether the management API origin check is enabled.
+     *
+     * @return {@code true} if cross-origin mutations to the management API are restricted
+     */
+    public boolean isManagementOriginCheckEnabled() {
+        return Boolean.parseBoolean(prop.getProperty(MANAGEMENT_ORIGIN_CHECK, "true"));
+    }
+
+    /**
+     * Returns the comma separated list of extra origins trusted by the management API.
+     *
+     * @return the trusted origins setting, or {@code null} if none configured
+     */
+    public String getManagementAllowedOrigins() {
+        return prop.getProperty(MANAGEMENT_ALLOWED_ORIGINS);
+    }
+
+    /**
+     * Returns whether a custom header is required on management API mutations.
+     *
+     * @return {@code true} if the custom header is required
+     */
+    public boolean isManagementRequireCustomHeader() {
+        return Boolean.parseBoolean(prop.getProperty(MANAGEMENT_REQUIRE_CUSTOM_HEADER, "false"));
+    }
+
+    /**
+     * Returns the name of the custom header required on management API mutations.
+     *
+     * @return the custom header name
+     */
+    public String getManagementCustomHeaderName() {
+        return prop.getProperty(MANAGEMENT_CUSTOM_HEADER_NAME, "X-DJL-Management");
+    }
+
+    /**
+     * Returns whether {@code application/json} is required on management API mutations.
+     *
+     * @return {@code true} if a JSON content type is required
+     */
+    public boolean isManagementRequireJsonContentType() {
+        return Boolean.parseBoolean(
+                prop.getProperty(MANAGEMENT_REQUIRE_JSON_CONTENT_TYPE, "false"));
+    }
+
+    /**
+     * Returns whether the management API {@code Host} header check is enabled.
+     *
+     * @return {@code true} if the {@code Host} header of management API requests is restricted
+     */
+    public boolean isManagementHostCheckEnabled() {
+        return resolveManagementHostCheck(
+                prop.getProperty(MANAGEMENT_HOST_CHECK), Utils.getenv(SAGEMAKER_MULTI_MODEL_ENV));
+    }
+
+    /**
+     * Resolves the effective value of {@code management_host_check} from the configured value and
+     * the environment.
+     *
+     * <p>An explicitly configured value (from {@code config.properties} or the {@code SERVING_}
+     * environment override, both reflected in {@code explicitValue}) always wins. When the key is
+     * unset the check defaults to {@code true}, except in a SageMaker multi-model endpoint
+     * container, signalled by the {@code SAGEMAKER_MULTI_MODEL} environment variable equal to
+     * {@code "true"} (case-insensitive); such a container's management routes are called by the
+     * hosting platform and are not reachable from a browser, so the check defaults to {@code
+     * false}.
+     *
+     * @param explicitValue the configured value of {@code management_host_check}, or {@code null}
+     *     if the key is not set
+     * @param sageMakerMultiModel the value of the {@code SAGEMAKER_MULTI_MODEL} environment
+     *     variable, or {@code null} if it is not set
+     * @return {@code true} if the host check should be enabled
+     */
+    static boolean resolveManagementHostCheck(String explicitValue, String sageMakerMultiModel) {
+        if (explicitValue != null) {
+            return Boolean.parseBoolean(explicitValue);
+        }
+        return !"true".equalsIgnoreCase(sageMakerMultiModel);
+    }
+
+    /**
+     * Returns the comma separated list of extra host names accepted by the management API.
+     *
+     * @return the accepted host names setting, or {@code null} if none configured
+     */
+    public String getManagementAllowedHosts() {
+        return prop.getProperty(MANAGEMENT_ALLOWED_HOSTS);
+    }
+
+    /**
+     * Returns the configured management address binding.
+     *
+     * @return the management address, defaulting to {@code http://127.0.0.1:8080}
+     */
+    public String getManagementAddress() {
+        return prop.getProperty(MANAGEMENT_ADDRESS, "http://127.0.0.1:8080");
+    }
+
+    /**
+     * Returns the configured inference address binding.
+     *
+     * @return the inference address, defaulting to {@code http://127.0.0.1:8080}
+     */
+    public String getInferenceAddress() {
+        return prop.getProperty(INFERENCE_ADDRESS, "http://127.0.0.1:8080");
     }
 
     /**
