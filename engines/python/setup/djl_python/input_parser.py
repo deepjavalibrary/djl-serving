@@ -11,6 +11,7 @@
 # BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, express or implied. See the License for
 # the specific language governing permissions and limitations under the License.
 import logging
+import os
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional, Callable
 
@@ -202,6 +203,158 @@ def parse_text_inputs_params(request_input: TextInput, input_item: Input,
     if "cached_prompt" in input_map:
         request_input.parameters["cached_prompt"] = input_map.pop(
             "cached_prompt")
+
+    _remove_loading_options(request_input.parameters, configs)
+
+
+# Where model code is fetched from is decided when the model is deployed, so
+# these keys are never taken from a request. None of them is a generation
+# option.
+_FETCH_OPTION_KEYS = frozenset({
+    "cache_dir",
+    "force_download",
+    "local_files_only",
+    "proxies",
+    "repo_type",
+    "revision",
+    "subfolder",
+    "token",
+    "tqdm_class",
+    "user_agent",
+    # Older transformers releases also accept these two.
+    "use_auth_token",
+    "resume_download",
+})
+
+# Keys that select code for the worker to run. Some models' generate() pass
+# "<prefix>_<name>" on to a sub-model's generate() as "<name>", so a key that
+# ends with "_<name>" counts as well.
+_CODE_OPTION_KEYS = ("custom_generate", "trust_remote_code")
+
+# Prefixes that models' generate() remove before passing keyword arguments on
+# to a sub-model: SeamlessM4T ("text_", "speech_"), Bark ("semantic_",
+# "coarse_", "fine_"), Qwen2.5-Omni and Qwen3-Omni ("thinker_", "talker_",
+# "token2wav_") and Moshi ("depth_decoder_"). Internal keys and the keys in
+# _FETCH_OPTION_KEYS also count after one of these prefixes.
+_SUB_MODEL_PREFIXES = ("text_", "speech_", "semantic_", "coarse_", "fine_",
+                       "thinker_", "talker_", "token2wav_", "depth_decoder_")
+
+# Request parameters that transformers pipelines pass on to generate() as a
+# dict of keyword arguments, so the keys above are removed inside them too.
+# For example, the automatic-speech-recognition, image-text-to-text and
+# text-to-audio pipelines read "generate_kwargs", and text-to-audio also reads
+# "forward_params".
+_GENERATE_ARGUMENT_DICTS = ("generate_kwargs", "forward_params")
+
+# Limits for the single warning logged per request.
+_MAX_LOGGED_KEYS = 5
+_MAX_LOGGED_KEY_LENGTH = 64
+
+
+def _secure_mode_enabled() -> bool:
+    # Same reading as the server side: only the literal "true", any case.
+    return os.environ.get("SAGEMAKER_SECURE_MODE", "").lower() == "true"
+
+
+def _printable_key(key: str) -> str:
+    key = key[:_MAX_LOGGED_KEY_LENGTH]
+    return "".join(c if c.isprintable() else "?" for c in key)
+
+
+def _loading_option(key: str) -> Optional[str]:
+    """
+    Returns which loading option a request key sets: a name in
+    ``_CODE_OPTION_KEYS`` or ``_FETCH_OPTION_KEYS``, ``"_"`` for an internal
+    key, or None for any other key.
+    """
+    if key.startswith("_"):
+        return "_"
+    for name in _CODE_OPTION_KEYS:
+        if key == name or key.endswith("_" + name):
+            return name
+    names = [key]
+    names.extend(key[len(prefix):] for prefix in _SUB_MODEL_PREFIXES
+                 if key.startswith(prefix))
+    for name in names:
+        if name.startswith("_"):
+            return "_"
+        if name in _FETCH_OPTION_KEYS:
+            return name
+    return None
+
+
+def _remove_loading_options(parameters, configs) -> None:
+    """
+    Removes options from request parameters that select code for the model
+    server to load, or where it is fetched from. Which code may run is decided
+    when the model is deployed, not per request.
+
+    These are always removed: ``custom_generate``, every key that starts with
+    an underscore (such keys are internal), and the keys that choose where
+    model code is fetched from (``revision``, ``cache_dir``, ``token`` and the
+    others in ``_FETCH_OPTION_KEYS``). ``trust_remote_code`` is kept only when
+    the model was deployed with ``option.trust_remote_code=true`` and Secure
+    Mode is off, because transformers requires it per call for some decoding
+    methods (for example contrastive search and group beam search). In Secure
+    Mode it is always removed, whatever ``SAGEMAKER_SECURITY_CONTROLS`` lists.
+
+    A key also counts with a sub-model prefix, as ``_loading_option``
+    describes. Keys are removed from the top level of ``parameters`` and from
+    the dicts in ``_GENERATE_ARGUMENT_DICTS``, which pipelines pass on to
+    generate(). Values nested anywhere else, such as tool definitions, are
+    left unchanged.
+
+    One warning is logged per request that had keys removed. It gives the
+    number of keys, the reasons and at most the first few key names, cut to a
+    fixed length. Values are never logged.
+    """
+    if not isinstance(parameters, dict):
+        return
+    if _secure_mode_enabled():
+        flag_reason = "trust_remote_code is not allowed in Secure Mode"
+    elif not getattr(configs, "trust_remote_code", False):
+        flag_reason = ("set option.trust_remote_code=true when deploying the "
+                       "model to allow trust_remote_code")
+    else:
+        flag_reason = None
+
+    removed = []
+    reasons = []
+    targets = [parameters]
+    targets.extend(parameters[name] for name in _GENERATE_ARGUMENT_DICTS
+                   if isinstance(parameters.get(name), dict))
+    for item in targets:
+        for key in list(item.keys()):
+            if not isinstance(key, str):
+                continue
+            option = _loading_option(key)
+            if option is None:
+                continue
+            if option == "custom_generate":
+                reason = ("custom_generate can only be set when the model is "
+                          "deployed")
+            elif option == "_":
+                reason = "keys starting with an underscore are internal"
+            elif option == "trust_remote_code":
+                if flag_reason is None:
+                    continue
+                reason = flag_reason
+            else:
+                reason = ("where model code is fetched from is decided when "
+                          "the model is deployed")
+            del item[key]
+            removed.append(key)
+            if reason not in reasons:
+                reasons.append(reason)
+
+    if removed:
+        # Log key names only, never values.
+        names = ", ".join(f"'{_printable_key(k)}'"
+                          for k in removed[:_MAX_LOGGED_KEYS])
+        if len(removed) > _MAX_LOGGED_KEYS:
+            names += f" and {len(removed) - _MAX_LOGGED_KEYS} more"
+        logging.warning(f"Ignoring {len(removed)} request parameter(s) "
+                        f"({names}): {'; '.join(reasons)}")
 
 
 def add_server_maintained_params(request_input: RequestInput,

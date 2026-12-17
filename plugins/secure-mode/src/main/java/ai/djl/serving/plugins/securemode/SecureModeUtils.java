@@ -114,15 +114,20 @@ public final class SecureModeUtils {
         logger.info(
                 "Secure Mode enabled with the following security controls: {}", securityControls);
 
+        // The model's own configuration or files choose the engine, and the checks below only
+        // cover Python and MPI. Refuse other engines, since skipping them lets a model opt out.
         String engine = modelInfo.getEngineName();
         if (!"Python".equals(engine) && !"MPI".equals(engine)) {
-            logger.info("Skipping security check for engine: {}", engine);
-            return;
+            throw new IllegalConfigurationException(
+                    "Engine "
+                            + engine
+                            + " is not supported in Secure Mode. Use the Python or MPI engine.");
         }
 
         Set<String> controls = new HashSet<>(Arrays.asList(securityControls.split("\\s*,\\s*")));
 
         validateProperties(modelInfo, SecureModeAllowList.PROPERTIES_ALLOWLIST);
+        validateArgumentsEnv();
         checkOptions(modelInfo, controls);
         if (untrustedChannels != null) {
             String[] untrustedPathList = untrustedChannels.split(",");
@@ -143,6 +148,23 @@ public final class SecureModeUtils {
             if (!allowedKeys.contains(key)) {
                 throw new IllegalConfigurationException(
                         "Property " + key + " is prohibited from being set in Secure Mode.");
+            }
+        }
+    }
+
+    /**
+     * In Secure Mode, model arguments may not be set through {@code ARGS_*} environment variables.
+     *
+     * <p>{@code ModelInfo} copies these straight into the model's {@code Criteria} arguments
+     * without passing through the properties checked by {@link #validateProperties}, so they could
+     * name keys such as {@code translatorFactory} or {@code djl_rpc_uri} that the allowlist refuses
+     * in serving.properties.
+     */
+    private static void validateArgumentsEnv() {
+        for (String key : Utils.getenv().keySet()) {
+            if (key.startsWith("ARGS_")) {
+                throw new IllegalConfigurationException(
+                        "Environment variable " + key + " is prohibited in Secure Mode.");
             }
         }
     }

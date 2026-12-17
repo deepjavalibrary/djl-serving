@@ -13,12 +13,15 @@
 package ai.djl.serving.util;
 
 import ai.djl.serving.Arguments;
+import ai.djl.serving.http.IllegalConfigurationException;
 import ai.djl.serving.wlm.util.SageMakerCompatibility;
 import ai.djl.serving.wlm.util.WlmConfigManager;
 import ai.djl.util.Ec2Utils;
 import ai.djl.util.NeuronUtils;
 import ai.djl.util.Utils;
 import ai.djl.util.cuda.CudaUtils;
+
+import com.google.gson.JsonPrimitive;
 
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
@@ -31,6 +34,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.management.ManagementFactory;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -56,11 +60,16 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 /** A class that hold configuration information. */
 public final class ConfigManager {
 
     private static final Logger logger = LoggerFactory.getLogger(ConfigManager.class);
+
+    // Characters that can end a value or start new structure in a YAML template.
+    private static final Pattern UNSAFE_TEMPLATE_VALUE =
+            Pattern.compile("[\\p{Cntrl}\"'\\\\{}\\[\\]#&*!|>%@`]|: ");
 
     private static final String INFERENCE_ADDRESS = "inference_address";
     private static final String MANAGEMENT_ADDRESS = "management_address";
@@ -306,6 +315,7 @@ public final class ConfigManager {
             home = System.getProperty("MODEL_SERVER_HOME");
             if (home == null) {
                 home = getCanonicalPath(".");
+                checkDependencyFolderTrusted(home);
                 return home;
             }
         }
@@ -315,7 +325,28 @@ public final class ConfigManager {
             throw new IllegalArgumentException("Model server home not exist: " + home);
         }
         home = getCanonicalPath(dir);
+        checkDependencyFolderTrusted(home);
         return home;
+    }
+
+    /**
+     * In SageMaker Secure Mode, refuses a model server home whose {@code deps} folder overlaps an
+     * untrusted channel.
+     *
+     * <p>The jars in {@code deps} are put on the class loader and their service providers are
+     * instantiated at startup, before {@link #init(Arguments)} runs and before the Secure Mode
+     * plugin checks any model.
+     *
+     * @param home the model server home
+     */
+    private static void checkDependencyFolderTrusted(String home) {
+        if (isSecureMode() && overlapsUntrustedChannel(Paths.get(home, "deps"))) {
+            throw new IllegalConfigurationException(
+                    "Model server home "
+                            + home
+                            + " has a deps folder that overlaps an untrusted channel, which is"
+                            + " prohibited in Secure Mode.");
+        }
     }
 
     /**
@@ -526,7 +557,154 @@ public final class ConfigManager {
                 }
             }
         }
+        checkPluginFoldersTrusted(list);
         return list;
+    }
+
+    /**
+     * In SageMaker Secure Mode, refuses any plugin folder that overlaps an untrusted channel.
+     *
+     * <p>Plugin jars run as soon as they are loaded, before the Secure Mode plugin checks any
+     * model, so this check cannot live in that plugin. The plugin folder can be set from the
+     * environment ({@code SERVING_PLUGIN_FOLDER}), and the folder is scanned recursively, so a
+     * folder inside a channel and a folder that contains one are both refused.
+     *
+     * @param folders the plugin folders to check
+     */
+    static void checkPluginFoldersTrusted(List<Path> folders) {
+        if (!isSecureMode()) {
+            return;
+        }
+        for (Path folder : folders) {
+            if (overlapsUntrustedChannel(folder)) {
+                throw new IllegalConfigurationException(
+                        "Plugin folder "
+                                + folder
+                                + " overlaps an untrusted channel, which is prohibited in Secure"
+                                + " Mode.");
+            }
+        }
+    }
+
+    /**
+     * In SageMaker Secure Mode, refuses a plugin jar whose real path is inside an untrusted
+     * channel.
+     *
+     * <p>A plugin folder can be trusted while a file in it is a symbolic link to a jar in an
+     * untrusted channel, and the class loader follows the link.
+     *
+     * @param jar the plugin jar to check
+     */
+    public static void checkPluginJarTrusted(Path jar) {
+        if (isSecureMode() && overlapsUntrustedChannel(jar)) {
+            throw new IllegalConfigurationException(
+                    "Plugin jar "
+                            + jar
+                            + " resolves to an untrusted channel, which is prohibited in Secure"
+                            + " Mode.");
+        }
+    }
+
+    /**
+     * In SageMaker Secure Mode, makes a workflow template parameter safe to insert into a template
+     * by text replacement.
+     *
+     * <p>A request parameter such as {@code model} is substituted into the template text before it
+     * is parsed. Unescaped, a value with a quote could add models or arguments to the workflow,
+     * outside the properties that the Secure Mode plugin checks. A JSON template gets the value as
+     * the content of a JSON string. For other formats, which have no single escape rule, a value
+     * with a character that can change the structure is refused.
+     *
+     * @param type the template file type, such as {@code json} or {@code yaml}
+     * @param value the replacement value
+     * @return the value to insert into the template
+     */
+    public static String escapeTemplateValue(String type, String value) {
+        if (!isSecureMode()) {
+            return value;
+        }
+        if ("json".equalsIgnoreCase(type)) {
+            String quoted = new JsonPrimitive(value).toString();
+            return quoted.substring(1, quoted.length() - 1);
+        }
+        if (UNSAFE_TEMPLATE_VALUE.matcher(value).find()) {
+            throw new IllegalConfigurationException(
+                    "Workflow template parameter contains characters that are prohibited in"
+                            + " Secure Mode.");
+        }
+        return value;
+    }
+
+    /**
+     * In SageMaker Secure Mode, refuses a workflow definition that the platform cannot trust.
+     *
+     * <p>A workflow definition sets each model's engine, options and arguments directly, outside
+     * the model properties that the Secure Mode plugin checks. A definition read from an untrusted
+     * channel (for example a {@code workflow.json} in the model directory) or from a remote URL is
+     * therefore refused. Built-in templates on the server class path are allowed.
+     *
+     * @param uri the workflow definition location
+     */
+    public static void checkWorkflowTrusted(URI uri) {
+        if (!isSecureMode()) {
+            return;
+        }
+        String scheme = uri.getScheme();
+        URI location = uri;
+        if ("jar".equalsIgnoreCase(scheme)) {
+            String inner = uri.getRawSchemeSpecificPart();
+            int sep = inner.indexOf("!/");
+            location = URI.create(sep >= 0 ? inner.substring(0, sep) : inner);
+            scheme = location.getScheme();
+        }
+        if (!"file".equalsIgnoreCase(scheme)) {
+            throw new IllegalConfigurationException(
+                    "Workflow "
+                            + uri
+                            + " is not a local file, which is prohibited in Secure Mode.");
+        }
+        if (overlapsUntrustedChannel(Paths.get(location))) {
+            throw new IllegalConfigurationException(
+                    "Workflow "
+                            + uri
+                            + " is in an untrusted channel, which is prohibited in Secure"
+                            + " Mode.");
+        }
+    }
+
+    private static boolean isSecureMode() {
+        return Boolean.parseBoolean(Utils.getenv("SAGEMAKER_SECURE_MODE"));
+    }
+
+    /**
+     * Returns whether a path is inside an untrusted channel, or contains one, compared by real
+     * path.
+     */
+    private static boolean overlapsUntrustedChannel(Path path) {
+        String channels = Utils.getenv("SAGEMAKER_UNTRUSTED_CHANNELS");
+        if (channels == null) {
+            return false;
+        }
+        Path real = toRealPath(path);
+        for (String entry : channels.split(",")) {
+            String channel = entry.trim();
+            if (channel.isEmpty()) {
+                continue;
+            }
+            Path untrusted = toRealPath(Paths.get(channel));
+            if (real.startsWith(untrusted) || untrusted.startsWith(real)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Path toRealPath(Path path) {
+        try {
+            return path.toRealPath();
+        } catch (IOException e) {
+            return path.toAbsolutePath().normalize();
+        }
     }
 
     /**

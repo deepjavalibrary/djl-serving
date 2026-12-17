@@ -417,12 +417,124 @@ public class SecureModePluginTest {
         Assert.assertTrue(SecureModeUtils.isTruthy(" 1 "));
     }
 
-    @Test
-    void testSkipValidation() throws IOException, ModelException {
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp = "Engine PyTorch is not supported in Secure Mode\\..*")
+    void testNonPythonEngineRefused() throws IOException, ModelException {
         mockSecurityEnv(
                 SecureModeUtils.TRUST_REMOTE_CODE_CONTROL,
                 TEST_MODEL_DIR.resolve("serving.properties"),
                 "engine=PyTorch\noption.trust_remote_code=true",
+                null);
+    }
+
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp =
+                    "Engine OnnxRuntime is not supported in Secure Mode\\..*")
+    void testOnnxCustomOpLibraryRefused() throws IOException, ModelException {
+        // As in a real ONNX model directory; without a .onnx file the server would try to convert
+        createFileWithContent(TEST_MODEL_DIR.resolve("model.onnx"), "onnx");
+        mockSecurityEnv(
+                SecureModeUtils.PICKLE_FILES_CONTROL,
+                TEST_MODEL_DIR.resolve("serving.properties"),
+                "engine=OnnxRuntime\noption.customOpLibrary=/opt/ml/model/libcustom.so",
+                null);
+    }
+
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp = "Engine RPC is not supported in Secure Mode\\..*")
+    void testRpcEngineRefused() throws IOException, ModelException {
+        mockSecurityEnv(
+                SecureModeUtils.PICKLE_FILES_CONTROL,
+                TEST_MODEL_DIR.resolve("serving.properties"),
+                "engine=RPC\ndjl_rpc_uri=http://127.0.0.1:9000\n"
+                        + "translatorFactory=ai.djl.translate.NoopServingTranslatorFactory",
+                null);
+    }
+
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp =
+                    "Engine OnnxRuntime is not supported in Secure Mode\\..*")
+    void testInferredEngineRefused() throws IOException, ModelException {
+        // No engine is configured; it is inferred from the model file.
+        mockSecurityEnv(
+                SecureModeUtils.PICKLE_FILES_CONTROL,
+                TEST_MODEL_DIR.resolve("model.onnx"),
+                "onnx",
+                null);
+    }
+
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp = "Engine PyTorch is not supported in Secure Mode\\..*")
+    void testEngineFromEnvRefused() throws IOException, ModelException {
+        // Nothing in the model directory names PyTorch, so the engine can only come from the env
+        try (MockedStatic<Utils> mockedUtils = mockSecureModeEnv()) {
+            mockedUtils.when(Utils::getenv).thenReturn(Map.of("OPTION_ENGINE", "PyTorch"));
+            validateSecurity(null);
+        }
+    }
+
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp =
+                    "Property translatorFactory is prohibited from being set in Secure Mode\\.")
+    void testTranslatorFactoryRefused() throws IOException, ModelException {
+        mockSecurityEnv(
+                SecureModeUtils.PICKLE_FILES_CONTROL,
+                TEST_MODEL_DIR.resolve("serving.properties"),
+                "engine=Python\ntranslatorFactory=ai.djl.translate.NoopServingTranslatorFactory");
+    }
+
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp =
+                    "Property djl_rpc_uri is prohibited from being set in Secure Mode\\.")
+    void testRpcUriRefused() throws IOException, ModelException {
+        mockSecurityEnv(
+                SecureModeUtils.PICKLE_FILES_CONTROL,
+                TEST_MODEL_DIR.resolve("serving.properties"),
+                "engine=Python\ndjl_rpc_uri=http://127.0.0.1:9000");
+    }
+
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp =
+                    "Environment variable ARGS_TRANSLATORFACTORY is prohibited in Secure Mode\\.")
+    void testArgumentsEnvRefused() throws IOException, ModelException {
+        try (MockedStatic<Utils> mockedUtils = mockSecureModeEnv()) {
+            mockedUtils
+                    .when(Utils::getenv)
+                    .thenReturn(
+                            Map.of(
+                                    "ARGS_TRANSLATORFACTORY",
+                                    "ai.djl.translate.NoopServingTranslatorFactory"));
+            validateSecurity("Python");
+        }
+    }
+
+    @Test
+    void testMpiEngineAllowed() throws IOException, ModelException {
+        mockSecurityEnv(
+                SecureModeUtils.PICKLE_FILES_CONTROL,
+                TEST_MODEL_DIR.resolve("serving.properties"),
+                "engine=MPI",
+                null);
+    }
+
+    @Test(
+            expectedExceptions = IllegalConfigurationException.class,
+            expectedExceptionsMessageRegExp =
+                    "Property option.customOpLibrary is prohibited from being set in Secure"
+                            + " Mode\\.")
+    void testMpiEngineValidated() throws IOException, ModelException {
+        mockSecurityEnv(
+                SecureModeUtils.PICKLE_FILES_CONTROL,
+                TEST_MODEL_DIR.resolve("serving.properties"),
+                "engine=MPI\noption.customOpLibrary=/opt/ml/model/libcustom.so",
                 null);
     }
 
@@ -515,6 +627,22 @@ public class SecureModePluginTest {
                 "foo",
                 TEST_MODEL_DIR.resolve("serving.properties"),
                 "option.pythonExecutable=/opt/djl/vllm_venv/bin/python");
+    }
+
+    private MockedStatic<Utils> mockSecureModeEnv() {
+        MockedStatic<Utils> mockedUtils =
+                Mockito.mockStatic(Utils.class, Mockito.CALLS_REAL_METHODS);
+        mockedUtils
+                .when(() -> Utils.getenv(SecureModeUtils.SECURE_MODE_ENV_VAR))
+                .thenReturn("true");
+        mockedUtils
+                .when(() -> Utils.getenv(SecureModeUtils.UNTRUSTED_CHANNELS_ENV_VAR))
+                .thenReturn(UNTRUSTED_DIR.toString());
+        mockedUtils
+                .when(() -> Utils.getenv(SecureModeUtils.SECURITY_CONTROLS_ENV_VAR))
+                .thenReturn(SecureModeUtils.PICKLE_FILES_CONTROL);
+        mockedUtils.when(() -> Utils.getNestedModelDir(Mockito.any())).thenReturn(TEST_MODEL_DIR);
+        return mockedUtils;
     }
 
     private void createFileWithContent(Path file, String content) throws IOException {
