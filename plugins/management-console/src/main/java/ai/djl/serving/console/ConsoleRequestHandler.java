@@ -207,7 +207,7 @@ public class ConsoleRequestHandler implements RequestHandler<Void> {
     }
 
     private void restart(ChannelHandlerContext ctx, HttpMethod method) {
-        requiresGet(method);
+        requiresPost(method);
         Path path = Paths.get("/.dockerenv");
         if (!Files.exists(path)) {
             throw new BadRequestException("Restart is supported on Docker environment only");
@@ -542,6 +542,12 @@ public class ConsoleRequestHandler implements RequestHandler<Void> {
 
     private static void requiresGet(HttpMethod method) {
         if (method != HttpMethod.GET) {
+            throw new MethodNotAllowedException();
+        }
+    }
+
+    private static void requiresPost(HttpMethod method) {
+        if (method != HttpMethod.POST) {
             throw new MethodNotAllowedException();
         }
     }
