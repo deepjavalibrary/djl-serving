@@ -12,6 +12,7 @@
  */
 package ai.djl.serving.console;
 
+import ai.djl.serving.http.BadRequestException;
 import ai.djl.serving.http.MethodNotAllowedException;
 
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
@@ -21,9 +22,13 @@ import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.QueryStringDecoder;
 
 import org.testng.Assert;
+import org.testng.SkipException;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
+
+import java.nio.file.Files;
+import java.nio.file.Paths;
 
 /** Tests that state-changing console operations refuse unless explicitly enabled. */
 public class ConsoleWriteGateTest {
@@ -94,6 +99,38 @@ public class ConsoleWriteGateTest {
     public void testWriteRoutesRefuseThroughDispatch(HttpMethod method, String uri) {
         System.clearProperty(KEY);
         Assert.assertThrows(MethodNotAllowedException.class, () -> dispatch(method, uri));
+    }
+
+    /**
+     * Proves the restart route refuses a non-POST method on its own, not via the write gate.
+     *
+     * <p>The write gate is open here, so the only thing left to refuse a GET is the method check.
+     * That check runs before the Docker probe and process exit, so a non-POST request cannot reach
+     * {@code System.exit} regardless of environment.
+     */
+    @Test
+    public void testRestartRefusesNonPostWhenWriteEnabled() {
+        System.setProperty(KEY, "true");
+        Assert.assertThrows(
+                MethodNotAllowedException.class,
+                () -> dispatch(HttpMethod.GET, "/console/api/restart"));
+    }
+
+    /**
+     * Proves a POST clears both gates and reaches the restart operation.
+     *
+     * <p>Outside Docker the operation refuses with {@link BadRequestException}, which is proof the
+     * request passed the write gate and the POST check. Inside Docker the operation would call
+     * {@code System.exit}, so the test is skipped there rather than taking down the JVM.
+     */
+    @Test
+    public void testRestartAcceptsPostWhenWriteEnabled() {
+        if (Files.exists(Paths.get("/.dockerenv"))) {
+            throw new SkipException("restart() calls System.exit in a Docker environment");
+        }
+        System.setProperty(KEY, "true");
+        Assert.assertThrows(
+                BadRequestException.class, () -> dispatch(HttpMethod.POST, "/console/api/restart"));
     }
 
     @Test
