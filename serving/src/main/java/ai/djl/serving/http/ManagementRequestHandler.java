@@ -97,6 +97,9 @@ public class ManagementRequestHandler extends HttpRequestHandler {
         }
         if ("server".equals(segments[1])) {
             if ("logging".equals(segments[2])) {
+                if (!HttpMethod.POST.equals(method)) {
+                    throw new MethodNotAllowedException();
+                }
                 handleConfigLogs(ctx, decoder);
                 return;
             } else if ("metrics".equals(segments[2])) {

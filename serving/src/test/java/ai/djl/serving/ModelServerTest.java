@@ -1046,6 +1046,12 @@ public class ModelServerTest {
         request(channel, HttpMethod.POST, url);
         assertHttpOk();
         Assert.assertFalse(log.isTraceEnabled());
+
+        // A read method no longer reconfigures logging; it is rejected with 405.
+        assertErrorCode(
+                HttpMethod.GET,
+                "/server/logging?level=trace",
+                HttpResponseStatus.METHOD_NOT_ALLOWED);
     }
 
     private void testPrometheusMetrics(Channel channel) throws InterruptedException {

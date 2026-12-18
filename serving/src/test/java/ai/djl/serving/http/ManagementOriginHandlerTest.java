@@ -423,6 +423,16 @@ public class ManagementOriginHandlerTest {
     }
 
     @Test
+    public void testConsoleRestartPostSameOriginForwarded() {
+        // restart now requires POST; a same-origin POST clears both checks and is forwarded to the
+        // downstream console handler.
+        FullHttpRequest req = request(HttpMethod.POST, "/console/api/restart");
+        req.headers().set(HttpHeaderNames.ORIGIN, SAME_ORIGIN);
+        req.headers().set("Sec-Fetch-Site", "same-origin");
+        assertAllowed(req);
+    }
+
+    @Test
     public void testStaticFileForeignHostAndOriginAllowed() {
         // A non-protected route (static console assets) is never inspected.
         FullHttpRequest req = requestWithHost(HttpMethod.GET, "/index.html", "attacker.example");
@@ -439,8 +449,19 @@ public class ManagementOriginHandlerTest {
     }
 
     @Test
-    public void testLoggingGetNoOriginAllowed() {
+    public void testLoggingGetNoOriginForwardedToDownstream() {
+        // A no-header GET is not blocked by the origin handler: a server-to-server caller sends no
+        // Origin, so the request is forwarded. The downstream logging handler now requires POST and
+        // answers such a GET with 405; that end-to-end rejection is covered by ModelServerTest.
         FullHttpRequest req = request(HttpMethod.GET, "/server/logging?level=debug");
+        assertAllowed(req);
+    }
+
+    @Test
+    public void testLoggingPostNoOriginForwarded() {
+        // The new primary path: a POST with no Origin and a loopback Host clears both checks and is
+        // forwarded to the downstream logging handler.
+        FullHttpRequest req = request(HttpMethod.POST, "/server/logging?level=debug");
         assertAllowed(req);
     }
 

@@ -74,7 +74,7 @@ public class ConsoleWriteGateTest {
     public Object[][] writeRoutes() {
         return new Object[][] {
             {HttpMethod.POST, "/console/api/upload"},
-            {HttpMethod.GET, "/console/api/restart"},
+            {HttpMethod.POST, "/console/api/restart"},
             {HttpMethod.POST, "/console/api/config"},
             {HttpMethod.POST, "/console/api/dependency"},
             {HttpMethod.DELETE, "/console/api/dependency/some.jar"},
