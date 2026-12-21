@@ -46,6 +46,8 @@ class PyProcess {
     static final Logger MODEL_METRIC = LoggerFactory.getLogger("model_metric");
 
     private static final long RETRY_DELAY_MILLIS = 1000;
+    // the workers of a model share its failure count
+    private static final Object FAILURE_COUNT_LOCK = new Object();
 
     private PyEnv pyEnv;
     private Model model;
@@ -301,7 +303,8 @@ class PyProcess {
      *
      * <p>Every failed start counts as a failure, so a process that cannot start marks the model as
      * failed once the retries are exhausted. The process is then unrecoverable and its worker
-     * terminates on the next request.
+     * terminates on the next request, as it does when a start fails with an {@link Error} or the
+     * wait between two starts is interrupted.
      *
      * @param id the {@code restartCount} after the failed process was stopped
      */
@@ -325,6 +328,11 @@ class PyProcess {
                     return;
                 }
                 logger.warn("Failed to restart python process, retrying ...", e);
+            } catch (Throwable t) {
+                // anything but an EngineException, such as an Error, would end the retries silently
+                modelUnrecoverable = true;
+                logger.error("Failed to restart python process", t);
+                return;
             } finally {
                 retryingStart = false;
                 lifecycleLock.unlock();
@@ -334,6 +342,9 @@ class PyProcess {
                 Thread.sleep(RETRY_DELAY_MILLIS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+                // the retries end here, so the worker terminates on its next request
+                modelUnrecoverable = true;
+                logger.error("Restart of python process interrupted", e);
                 return;
             }
         }
@@ -349,11 +360,12 @@ class PyProcess {
     /**
      * Restarts the python process if its output ended without the model server stopping it.
      *
-     * <p>{@link #predictStandard} restarts a process that crashes during a request. This covers a
-     * crash while the worker is idle, which would otherwise leave the worker failing every request
-     * while {@code /ping} reports healthy. Async mode restarts through the connection's error
-     * callback, and MPI mode through {@link #hasProcessExitedAbruptly()}, so both are left to those
-     * paths.
+     * <p>{@link #predictStandard} counts and restarts a process that crashes during a request,
+     * although in the model server the worker that ran the request then terminates, which stops the
+     * new process. This covers a crash while the worker is idle, which would otherwise leave the
+     * worker failing every request while {@code /ping} reports healthy. Async mode restarts through
+     * the connection's error callback, and MPI mode through {@link #hasProcessExitedAbruptly()}, so
+     * both are left to those paths.
      *
      * @param id the {@code restartCount} the process was started with
      */
@@ -516,8 +528,10 @@ class PyProcess {
         // has changed, and its caller then sees the failure counted
         int failures = 0;
         if (error) {
-            failures = model.intProperty("failed", 0);
-            model.setProperty("failed", String.valueOf(failures + 1));
+            synchronized (FAILURE_COUNT_LOCK) {
+                failures = model.intProperty("failed", 0);
+                model.setProperty("failed", String.valueOf(failures + 1));
+            }
         }
         restartCount.getAndIncrement();
         logger.info("Stop process: {}:{}, failure={}", workerId, pid, error);

@@ -161,7 +161,8 @@ public class WorkerPool<I, O> {
      * Returns if the worker groups is fully scaled.
      *
      * <p>Only running workers count. A worker that has stopped stays in its group until {@link
-     * #cleanup()} removes it, so counting it would report a worker that no longer serves.
+     * #cleanup()} removes it, at least a minute later, so counting it would report a worker that no
+     * longer serves.
      *
      * @return true if every worker group has at least its minimum number of running workers
      */
