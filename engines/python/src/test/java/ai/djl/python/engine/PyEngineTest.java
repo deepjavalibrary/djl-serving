@@ -72,6 +72,7 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -874,6 +875,39 @@ public class PyEngineTest {
     }
 
     @Test
+    public void testFailedRequestWaitsForTheLockWhileItsProcessIsCurrent() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            int id = process.getRestartCount();
+            Field field = PyProcess.class.getDeclaredField("lifecycleLock");
+            field.setAccessible(true);
+            ReentrantLock lock = (ReentrantLock) field.get(process);
+            CompletableFuture<Boolean> request;
+            lock.lock();
+            try {
+                request = CompletableFuture.supplyAsync(() -> process.restartFailedProcess(id));
+                waitFor("the request to wait for the lock", lock::hasQueuedThreads);
+                // longer than one wait for the lock: the request keeps waiting while its process
+                // has not been stopped
+                Thread.sleep(500);
+                Assert.assertFalse(request.isDone());
+            } finally {
+                lock.unlock();
+            }
+            Assert.assertTrue(request.get(10, TimeUnit.SECONDS));
+            waitFor("the restart", process::isReady);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        }
+    }
+
+    @Test
     public void testProcessExitInMpiModeIsLeftToTheNextRequest()
             throws IOException, ModelException {
         try (Model model = Model.newInstance("mpi", Device.cpu(), "Python")) {
@@ -1097,6 +1131,53 @@ public class PyEngineTest {
     }
 
     @Test
+    public void testRestartRunsOutsideTheCommonPool() throws Exception {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path barrier = tmp.resolve("start_barrier_" + RandomUtils.nextInt());
+        Files.deleteIfExists(barrier);
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optOption("env", "ECHO_START_BARRIER=" + barrier.toAbsolutePath())
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Files.createFile(barrier);
+            try {
+                kill(process.getProcessHandle());
+                // the restart and its monitor hold their threads while the new process waits at
+                // the barrier, and /ping runs on the common pool
+                Thread restart = waitForThreadIn("restartPythonProcess");
+                Thread monitor = waitForThreadIn("monitorRestart");
+                Assert.assertFalse(restart instanceof ForkJoinWorkerThread, restart.getName());
+                Assert.assertFalse(monitor instanceof ForkJoinWorkerThread, monitor.getName());
+            } finally {
+                Files.deleteIfExists(barrier);
+            }
+            waitFor("the restart", process::isReady);
+        }
+    }
+
+    @Test
+    public void testInitFailureOutsideTheRetriesIsUnrecoverable() throws Exception {
+        Path failInit = failInitFile();
+        try (ZooModel<Input, Output> model = failInitCriteria(failInit).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            // a start outside the restart retries, as the async-mode and MPI restarts make
+            process.stopPythonProcess(false);
+            Files.writeString(failInit, "always");
+            Assert.assertThrows(EngineException.class, process::startPythonProcess);
+            Assert.assertTrue(process.isModelUnrecoverable());
+        } finally {
+            Files.deleteIfExists(failInit);
+        }
+    }
+
+    @Test
     public void testRestartGivesUpAfterRetryThreshold() throws Exception {
         Path failInit = failInitFile();
         try (ZooModel<Input, Output> model = failInitCriteria(failInit).loadModel();
@@ -1207,6 +1288,23 @@ public class PyEngineTest {
             }
         }
         return null;
+    }
+
+    private static Thread waitForThreadIn(String method) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (System.nanoTime() < deadline) {
+            for (Map.Entry<Thread, StackTraceElement[]> entry :
+                    Thread.getAllStackTraces().entrySet()) {
+                for (StackTraceElement frame : entry.getValue()) {
+                    if (PyProcess.class.getName().equals(frame.getClassName())
+                            && method.equals(frame.getMethodName())) {
+                        return entry.getKey();
+                    }
+                }
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("No thread runs " + method);
     }
 
     private static void kill(ProcessHandle process) throws Exception {

@@ -35,6 +35,8 @@ import java.util.Scanner;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
@@ -48,6 +50,14 @@ class PyProcess {
     private static final long RETRY_DELAY_MILLIS = 1000;
     // the workers of a model share its failure count
     private static final Object FAILURE_COUNT_LOCK = new Object();
+    // not the common pool, which /ping uses: a restart holds its thread while the model loads
+    private static final ExecutorService RESTARTS =
+            Executors.newCachedThreadPool(
+                    r -> {
+                        Thread t = Executors.defaultThreadFactory().newThread(r);
+                        t.setDaemon(true);
+                        return t;
+                    });
 
     private PyEnv pyEnv;
     private Model model;
@@ -283,8 +293,9 @@ class PyProcess {
                         logger.info("Restart python process ...");
                         int stopped = restartCount.get();
                         restartFuture =
-                                CompletableFuture.runAsync(() -> restartPythonProcess(stopped));
-                        CompletableFuture.runAsync(this::monitorRestart);
+                                CompletableFuture.runAsync(
+                                        () -> restartPythonProcess(stopped), RESTARTS);
+                        CompletableFuture.runAsync(this::monitorRestart, RESTARTS);
                         return true;
                     } finally {
                         lifecycleLock.unlock();
@@ -361,11 +372,11 @@ class PyProcess {
      * Restarts the python process if its output ended without the model server stopping it.
      *
      * <p>{@link #predictStandard} counts and restarts a process that crashes during a request,
-     * although in the model server the worker that ran the request then terminates, which stops the
-     * new process. This covers a crash while the worker is idle, which would otherwise leave the
-     * worker failing every request while {@code /ping} reports healthy. Async mode restarts through
-     * the connection's error callback, and MPI mode through {@link #hasProcessExitedAbruptly()}, so
-     * both are left to those paths.
+     * although outside rolling-batch mode the model server's worker that ran the request then
+     * terminates, which stops the new process. This covers a crash while the worker is idle, which
+     * would otherwise leave the worker failing every request while {@code /ping} reports healthy.
+     * Async mode restarts through the connection's error callback, and MPI mode through {@link
+     * #hasProcessExitedAbruptly()}, so both are left to those paths.
      *
      * @param id the {@code restartCount} the process was started with
      */
