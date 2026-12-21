@@ -23,6 +23,11 @@ from concurrent.futures.process import BrokenProcessPool
 from djl_python import Input
 from djl_python import Output
 
+# a start waits while the test holds this file, before the engine listens
+START_BARRIER = os.environ.get("ECHO_START_BARRIER")
+while START_BARRIER and os.path.exists(START_BARRIER):
+    time.sleep(0.05)
+
 
 def stream_token():
     for i in range(5):
@@ -39,6 +44,15 @@ def handle(inputs: Input):
         # initialization waits while the test holds the barrier file
         while os.path.exists(barrier):
             time.sleep(0.05)
+    fail_init = inputs.get_property("fail_init")
+    if fail_init and inputs.is_empty() and os.path.exists(fail_init):
+        # initialization crashes while the test holds this file, and only
+        # once if the file says so
+        with open(fail_init) as f:
+            once = f.read().strip() == "once"
+        if once:
+            os.remove(fail_init)
+        sys.exit(1)
     if inputs.contains_key("exception"):
         ex = inputs.get_as_string("exception")
         raise ValueError(ex)
