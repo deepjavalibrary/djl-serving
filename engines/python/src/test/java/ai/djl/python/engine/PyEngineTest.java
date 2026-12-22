@@ -856,6 +856,70 @@ public class PyEngineTest {
     }
 
     @Test
+    public void testExitJustAfterARestartLoadedTheModelIsRestarted() throws Exception {
+        Path closeOutput = closeOutputFile();
+        try (ZooModel<Input, Output> model = closeOutputCriteria(closeOutput).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Files.createFile(closeOutput);
+            kill(process.getProcessHandle());
+            // the new process ends its output before it answers the model load, so its restart
+            // loads the model with the end of the process already seen. The end of the output
+            // counts it, and restarts the process once the restart is done
+            waitFor(
+                    "the restarts",
+                    () -> "2".equals(model.getProperty("failed")) && process.isReady());
+            Assert.assertFalse(Files.exists(closeOutput));
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "2");
+        } finally {
+            Files.deleteIfExists(closeOutput);
+        }
+    }
+
+    @Test
+    public void testExitJustAfterTheFirstLoadIsRestarted() throws Exception {
+        Path closeOutput = closeOutputFile();
+        Files.createFile(closeOutput);
+        try (ZooModel<Input, Output> model = closeOutputCriteria(closeOutput).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            // the first process ends its output before it answers the model load
+            waitFor(
+                    "the restart",
+                    () -> "1".equals(model.getProperty("failed")) && process.isReady());
+            Assert.assertFalse(Files.exists(closeOutput));
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        } finally {
+            Files.deleteIfExists(closeOutput);
+        }
+    }
+
+    @Test
+    public void testExitJustAfterTheLoadInAsyncModeIsRestartedByTheConnection() throws Exception {
+        Path closeOutput = closeOutputFile();
+        Files.createFile(closeOutput);
+        try (ZooModel<Input, Output> model =
+                        closeOutputCriteria("async_echo", closeOutput).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            // the end of the output does not restart a process in async mode, so the start
+            // stops the process whose output ended, and the connection's error callback
+            // restarts it
+            waitFor("the restart", process::isReady);
+            Assert.assertFalse(Files.exists(closeOutput));
+        } finally {
+            Files.deleteIfExists(closeOutput);
+        }
+    }
+
+    @Test
     public void testFailedRequestDoesNotWaitForAnotherRestart() throws Exception {
         Criteria<Input, Output> criteria =
                 Criteria.builder()
@@ -1333,6 +1397,27 @@ public class PyEngineTest {
                 .setTypes(Input.class, Output.class)
                 .optModelPath(Paths.get("src/test/resources/echo"))
                 .optOption("fail_init", failInit.toAbsolutePath().toString())
+                .optEngine("Python")
+                .build();
+    }
+
+    private static Path closeOutputFile() throws IOException {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path closeOutput = tmp.resolve("close_output_" + RandomUtils.nextInt());
+        Files.deleteIfExists(closeOutput);
+        return closeOutput;
+    }
+
+    private static Criteria<Input, Output> closeOutputCriteria(Path closeOutput) {
+        return closeOutputCriteria("echo", closeOutput);
+    }
+
+    private static Criteria<Input, Output> closeOutputCriteria(String model, Path closeOutput) {
+        // the model's initialization ends the output of its process, once, while this file exists
+        return Criteria.builder()
+                .setTypes(Input.class, Output.class)
+                .optModelPath(Paths.get("src/test/resources", model))
+                .optOption("close_output", closeOutput.toAbsolutePath().toString())
                 .optEngine("Python")
                 .build();
     }

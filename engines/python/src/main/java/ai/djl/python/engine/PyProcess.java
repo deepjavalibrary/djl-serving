@@ -452,6 +452,7 @@ class PyProcess {
     }
 
     private void doStartPythonProcess() {
+        boolean loaded = false;
         try {
             modelLoaded = false;
             int id = restartCount.get();
@@ -491,6 +492,7 @@ class PyProcess {
             predict(init, pyEnv.getModelLoadingTimeout(), true);
             readyId = id; // before modelLoaded, so a request that sees it ready reads this id
             modelLoaded = true;
+            loaded = true;
         } catch (EngineException e) {
             started = false;
             throw e;
@@ -504,7 +506,10 @@ class PyProcess {
             started = false;
             throw new EngineException("Failed to loaded model.", e);
         } finally {
-            if (!started) {
+            // where the end of the output restarts the process, a process that ends after its
+            // model loaded is left to it, as one that ends later is: stopping it here would count
+            // the failure with nothing to restart the process
+            if (!loaded || (!started && !restartsOnExit())) {
                 stopPythonProcess(true);
             }
         }

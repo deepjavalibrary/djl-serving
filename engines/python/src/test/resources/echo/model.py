@@ -53,6 +53,18 @@ def handle(inputs: Input):
         if once:
             os.remove(fail_init)
         sys.exit(1)
+    close_output = inputs.get_property("close_output")
+    if close_output and inputs.is_empty() and os.path.exists(close_output):
+        # initialization ends the output of the process a second before it
+        # answers, once: the model server then sees a process that ends just
+        # after its model loaded
+        os.remove(close_output)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, 1)
+        os.dup2(devnull, 2)
+        time.sleep(1)
     if inputs.contains_key("exception"):
         ex = inputs.get_as_string("exception")
         raise ValueError(ex)
