@@ -295,7 +295,14 @@ class PyProcess {
                         restartFuture =
                                 CompletableFuture.runAsync(
                                         () -> restartPythonProcess(stopped), RESTARTS);
-                        CompletableFuture.runAsync(this::monitorRestart, RESTARTS);
+                        if (!restartsOnExit()) {
+                            // the monitor flags a new process that dies before its restart is
+                            // done, for the next request to restart it. Where the end of its
+                            // output restarts the process, the flag would count and restart the
+                            // same death a second time, and a death before the model is loaded
+                            // fails the start, which is retried
+                            CompletableFuture.runAsync(this::monitorRestart, RESTARTS);
+                        }
                         return true;
                     } finally {
                         lifecycleLock.unlock();
@@ -381,9 +388,17 @@ class PyProcess {
      * @param id the {@code restartCount} the process was started with
      */
     void onProcessExit(int id) {
-        if (!pyEnv.isMpiMode() && !pyEnv.isAsyncMode()) {
+        if (restartsOnExit()) {
             restartFailedProcess(id, true);
         }
+    }
+
+    /**
+     * Returns whether {@link #onProcessExit} restarts the process, which it does outside of MPI and
+     * async mode.
+     */
+    private boolean restartsOnExit() {
+        return !pyEnv.isMpiMode() && !pyEnv.isAsyncMode();
     }
 
     static String exitCode(Process process) {

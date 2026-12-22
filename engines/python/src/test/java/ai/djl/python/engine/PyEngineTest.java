@@ -802,6 +802,60 @@ public class PyEngineTest {
     }
 
     @Test
+    public void testExitJustAfterARestartIsCountedOnce() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Field lockField = PyProcess.class.getDeclaredField("lifecycleLock");
+            lockField.setAccessible(true);
+            ReentrantLock lock = (ReentrantLock) lockField.get(process);
+            Field futureField = PyProcess.class.getDeclaredField("restartFuture");
+            futureField.setAccessible(true);
+
+            long restartBegan = System.nanoTime();
+            kill(process.getProcessHandle());
+            waitFor(
+                    "the restart",
+                    () -> "1".equals(model.getProperty("failed")) && process.isReady());
+            // the new process dies right after its model loaded, while its restart still holds
+            // the lock and is not done, as when the restart thread is descheduled there
+            lock.lock();
+            try {
+                futureField.set(process, new CompletableFuture<Void>());
+                kill(process.getProcessHandle());
+                // a restart monitor first checks 5 seconds after the restart began, then every
+                // second
+                long checked =
+                        Math.max(
+                                restartBegan + TimeUnit.SECONDS.toNanos(7),
+                                System.nanoTime() + TimeUnit.SECONDS.toNanos(2));
+                while (System.nanoTime() < checked && !process.hasProcessExitedAbruptly()) {
+                    Thread.sleep(50);
+                }
+                // a flag would make the next request count and restart the same death again
+                Assert.assertFalse(process.hasProcessExitedAbruptly());
+            } finally {
+                lock.unlock();
+            }
+            // the end of the output of the process counts the death once and restarts it
+            waitFor(
+                    "the second restart",
+                    () -> "2".equals(model.getProperty("failed")) && process.isReady());
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "2");
+        }
+    }
+
+    @Test
     public void testFailedRequestDoesNotWaitForAnotherRestart() throws Exception {
         Criteria<Input, Output> criteria =
                 Criteria.builder()
@@ -922,6 +976,28 @@ public class PyEngineTest {
     }
 
     @Test
+    public void testRestartInMpiModeKeepsItsMonitor() throws Exception {
+        try (Model model = Model.newInstance("mpi", Device.cpu(), "Python")) {
+            model.load(Paths.get("src/test/resources/echo"));
+            PyEnv pyEnv = new PyEnv(true);
+            pyEnv.setTensorParallelDegree(1);
+            PyProcess process = new PyProcess(model, pyEnv, 0);
+            try {
+                waitFor(
+                        "earlier restart monitors to end",
+                        () -> threadIn("monitorRestart") == null);
+                // the end of the output of an MPI process does not restart it, so the monitor
+                // flags a new process that dies before its restart is done, for the next request
+                Assert.assertTrue(process.restartFailedProcess(process.getRestartCount()));
+                Thread monitor = waitForThreadIn("monitorRestart");
+                Assert.assertFalse(monitor instanceof ForkJoinWorkerThread, monitor.getName());
+            } finally {
+                process.cleanUp();
+            }
+        }
+    }
+
+    @Test
     public void testExitCode() throws IOException, InterruptedException {
         Process exited = new ProcessBuilder("python3", "-c", "import sys; sys.exit(3)").start();
         Assert.assertTrue(exited.waitFor(10, TimeUnit.SECONDS));
@@ -952,8 +1028,8 @@ public class PyEngineTest {
             kill(process.getProcessHandle());
             // the crash and the start that fails are two failures
             waitFor("the failed start", () -> "2".equals(model.getProperty("failed")));
-            // an abrupt exit seen during the failed start, as monitorRestart reports one, must not
-            // restart the process that the next start brings up
+            // an abrupt exit seen during the failed start, as the restart monitor and the output
+            // of an MPI process report one, must not restart the process the next start brings up
             Field field = PyProcess.class.getDeclaredField("processExitedAbruptly");
             field.setAccessible(true);
             ((AtomicInteger) field.get(process)).set(1);
@@ -1148,12 +1224,10 @@ public class PyEngineTest {
             Files.createFile(barrier);
             try {
                 kill(process.getProcessHandle());
-                // the restart and its monitor hold their threads while the new process waits at
-                // the barrier, and /ping runs on the common pool
+                // the restart holds its thread while the new process waits at the barrier, and
+                // /ping runs on the common pool
                 Thread restart = waitForThreadIn("restartPythonProcess");
-                Thread monitor = waitForThreadIn("monitorRestart");
                 Assert.assertFalse(restart instanceof ForkJoinWorkerThread, restart.getName());
-                Assert.assertFalse(monitor instanceof ForkJoinWorkerThread, monitor.getName());
             } finally {
                 Files.deleteIfExists(barrier);
             }
@@ -1290,17 +1364,25 @@ public class PyEngineTest {
         return null;
     }
 
+    /** Returns a thread that runs the given method of PyProcess, or null. */
+    private static Thread threadIn(String method) {
+        for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
+            for (StackTraceElement frame : entry.getValue()) {
+                if (PyProcess.class.getName().equals(frame.getClassName())
+                        && method.equals(frame.getMethodName())) {
+                    return entry.getKey();
+                }
+            }
+        }
+        return null;
+    }
+
     private static Thread waitForThreadIn(String method) throws InterruptedException {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
         while (System.nanoTime() < deadline) {
-            for (Map.Entry<Thread, StackTraceElement[]> entry :
-                    Thread.getAllStackTraces().entrySet()) {
-                for (StackTraceElement frame : entry.getValue()) {
-                    if (PyProcess.class.getName().equals(frame.getClassName())
-                            && method.equals(frame.getMethodName())) {
-                        return entry.getKey();
-                    }
-                }
+            Thread thread = threadIn(method);
+            if (thread != null) {
+                return thread;
             }
             Thread.sleep(50);
         }
