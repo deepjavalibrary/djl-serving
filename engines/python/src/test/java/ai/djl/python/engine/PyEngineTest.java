@@ -920,6 +920,87 @@ public class PyEngineTest {
     }
 
     @Test
+    public void testExitWhileItsOutputStaysOpenIsRestarted() throws Exception {
+        Path outputHolder = outputHolderFile();
+        Path holderPid = Paths.get(outputHolder + ".pid");
+        Files.createFile(outputHolder);
+        ProcessHandle holder = null;
+        try (ZooModel<Input, Output> model = outputHolderCriteria(outputHolder).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            holder = ProcessHandle.of(Long.parseLong(Files.readString(holderPid).trim())).get();
+            ProcessHandle python = process.getProcessHandle();
+            kill(python);
+            // the process the model started keeps the output of the dead process open, so only
+            // the exit of the process tells that it died
+            Assert.assertTrue(holder.isAlive());
+            waitFor(
+                    "the restart",
+                    () -> {
+                        ProcessHandle current = process.getProcessHandle();
+                        return current != null
+                                && current.pid() != python.pid()
+                                && process.isReady();
+                    });
+            Assert.assertEquals(model.getProperty("failed"), "1");
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        } finally {
+            if (holder != null) {
+                holder.destroyForcibly();
+            }
+            Files.deleteIfExists(outputHolder);
+            Files.deleteIfExists(holderPid);
+        }
+    }
+
+    @Test
+    public void testExitCallbackRunsOutsideTheCommonPool() throws Exception {
+        Path outputHolder = outputHolderFile();
+        Path holderPid = Paths.get(outputHolder + ".pid");
+        Files.createFile(outputHolder);
+        ProcessHandle holder = null;
+        try (ZooModel<Input, Output> model = outputHolderCriteria(outputHolder).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            holder = ProcessHandle.of(Long.parseLong(Files.readString(holderPid).trim())).get();
+            ProcessHandle python = process.getProcessHandle();
+            Field field = PyProcess.class.getDeclaredField("lifecycleLock");
+            field.setAccessible(true);
+            ReentrantLock lock = (ReentrantLock) field.get(process);
+            lock.lock();
+            try {
+                kill(python);
+                // the output of the dead process stays open, so only the callback of its exit
+                // runs onProcessExit. It waits for the lock here, as it does for as long as a start
+                // of the same process holds it, and /ping runs on the common pool
+                Thread exit = waitForThreadIn("onProcessExit");
+                Assert.assertFalse(exit instanceof ForkJoinWorkerThread, exit.getName());
+            } finally {
+                lock.unlock();
+            }
+            waitFor(
+                    "the restart",
+                    () -> {
+                        ProcessHandle current = process.getProcessHandle();
+                        return current != null
+                                && current.pid() != python.pid()
+                                && process.isReady();
+                    });
+        } finally {
+            if (holder != null) {
+                holder.destroyForcibly();
+            }
+            Files.deleteIfExists(outputHolder);
+            Files.deleteIfExists(holderPid);
+        }
+    }
+
+    @Test
     public void testFailedRequestDoesNotWaitForAnotherRestart() throws Exception {
         Criteria<Input, Output> criteria =
                 Criteria.builder()
@@ -1418,6 +1499,25 @@ public class PyEngineTest {
                 .setTypes(Input.class, Output.class)
                 .optModelPath(Paths.get("src/test/resources", model))
                 .optOption("close_output", closeOutput.toAbsolutePath().toString())
+                .optEngine("Python")
+                .build();
+    }
+
+    private static Path outputHolderFile() throws IOException {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path outputHolder = tmp.resolve("output_holder_" + RandomUtils.nextInt());
+        Files.deleteIfExists(outputHolder);
+        Files.deleteIfExists(Paths.get(outputHolder + ".pid"));
+        return outputHolder;
+    }
+
+    private static Criteria<Input, Output> outputHolderCriteria(Path outputHolder) {
+        // the echo model's initialization starts, once, a process that shares the output of its
+        // process and outlives it, while this file exists
+        return Criteria.builder()
+                .setTypes(Input.class, Output.class)
+                .optModelPath(Paths.get("src/test/resources/echo"))
+                .optOption("output_holder", outputHolder.toAbsolutePath().toString())
                 .optEngine("Python")
                 .build();
     }

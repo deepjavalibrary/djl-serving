@@ -16,6 +16,7 @@ Test Python model example.
 
 import logging
 import os
+import subprocess
 import sys
 import time
 from concurrent.futures.process import BrokenProcessPool
@@ -65,6 +66,17 @@ def handle(inputs: Input):
         os.dup2(devnull, 1)
         os.dup2(devnull, 2)
         time.sleep(1)
+    output_holder = inputs.get_property("output_holder")
+    if output_holder and inputs.is_empty() and os.path.exists(output_holder):
+        # initialization starts, once, a process that shares the output of
+        # this process and outlives it, as a process a model starts can, and
+        # leaves its pid in the file's name + ".pid"
+        sleep = "import time; time.sleep(600)"
+        args = [sys.executable, "-c", sleep, output_holder]
+        holder = subprocess.Popen(args, stdout=1, stderr=2)
+        with open(output_holder, "w") as f:
+            f.write(str(holder.pid))
+        os.replace(output_holder, output_holder + ".pid")
     if inputs.contains_key("exception"):
         ex = inputs.get_as_string("exception")
         raise ValueError(ex)

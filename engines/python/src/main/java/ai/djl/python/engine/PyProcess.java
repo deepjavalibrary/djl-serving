@@ -297,10 +297,10 @@ class PyProcess {
                                         () -> restartPythonProcess(stopped), RESTARTS);
                         if (!restartsOnExit()) {
                             // the monitor flags a new process that dies before its restart is
-                            // done, for the next request to restart it. Where the end of its
-                            // output restarts the process, the flag would count and restart the
-                            // same death a second time, and a death before the model is loaded
-                            // fails the start, which is retried
+                            // done, for the next request to restart it. Where onProcessExit
+                            // restarts the process, the flag would count and restart the same
+                            // death a second time, and a death before the model is loaded fails
+                            // the start, which is retried
                             CompletableFuture.runAsync(this::monitorRestart, RESTARTS);
                         }
                         return true;
@@ -376,7 +376,12 @@ class PyProcess {
     }
 
     /**
-     * Restarts the python process if its output ended without the model server stopping it.
+     * Restarts the python process if it exited, or its output ended, without the model server
+     * stopping it.
+     *
+     * <p>Both are watched because either can come without the other: a process that dies while
+     * processes it started still hold its output is seen by its exit only. Whichever comes second
+     * finds the process already restarted and does nothing.
      *
      * <p>{@link #predictStandard} counts and restarts a process that crashes during a request,
      * although outside rolling-batch mode the model server's worker that ran the request then
@@ -472,6 +477,9 @@ class PyProcess {
             latch = new CountDownLatch(connections.size());
             err.start();
             out.start();
+            // not on the thread that completes onExit, usually a common pool thread: the callback
+            // waits for the lock for as long as a start of this process holds it
+            process.onExit().thenRunAsync(() -> onProcessExit(id), RESTARTS);
             if (!latch.await(2, TimeUnit.MINUTES)) {
                 throw new EngineException("Python process startup time out.");
             }
@@ -506,9 +514,9 @@ class PyProcess {
             started = false;
             throw new EngineException("Failed to loaded model.", e);
         } finally {
-            // where the end of the output restarts the process, a process that ends after its
-            // model loaded is left to it, as one that ends later is: stopping it here would count
-            // the failure with nothing to restart the process
+            // where onProcessExit restarts the process, a process that ends after its model
+            // loaded is left to it, as one that ends later is: stopping it here would count the
+            // failure with nothing to restart the process
             if (!loaded || (!started && !restartsOnExit())) {
                 stopPythonProcess(true);
             }
