@@ -1001,6 +1001,75 @@ public class PyEngineTest {
     }
 
     @Test
+    public void testLateReaderOfADeadProcessLeavesItsRestartAlone() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Field field = PyProcess.class.getDeclaredField("latch");
+            field.setAccessible(true);
+            CountDownLatch paused = new CountDownLatch(1);
+            CountDownLatch resume = new CountDownLatch(1);
+            AtomicBoolean first = new AtomicBoolean(true);
+            // the latch of the start that is done. The first reader that reads it at the end of
+            // the output is held there, as a reader descheduled after it checked the id of its
+            // process
+            CountDownLatch done =
+                    new CountDownLatch(0) {
+
+                        /** {@inheritDoc} */
+                        @Override
+                        public long getCount() {
+                            if (first.getAndSet(false)) {
+                                paused.countDown();
+                                try {
+                                    resume.await(60, TimeUnit.SECONDS);
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                                // as a latch not released yet, so that the reader releases the
+                                // latch it finds next
+                                return 1;
+                            }
+                            return super.getCount();
+                        }
+                    };
+            field.set(process, done);
+            ProcessHandle python = process.getProcessHandle();
+            kill(python);
+            Assert.assertTrue(paused.await(10, TimeUnit.SECONDS));
+            // the other reader or the exit callback restarts the process, unless the stop waits
+            // for the held reader
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (field.get(process) == done && System.nanoTime() < deadline) {
+                Thread.sleep(50);
+            }
+            resume.countDown();
+            // a reader that released the latch of the next start would make that start wait for
+            // its process to end, as one that never started, and count the failure a second time
+            waitFor(
+                    "the restart",
+                    () -> {
+                        ProcessHandle current = process.getProcessHandle();
+                        return current != null
+                                && current.pid() != python.pid()
+                                && process.isReady();
+                    });
+            Assert.assertEquals(model.getProperty("failed"), "1");
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        }
+    }
+
+    @Test
     public void testFailedRequestDoesNotWaitForAnotherRestart() throws Exception {
         Criteria<Input, Output> criteria =
                 Criteria.builder()

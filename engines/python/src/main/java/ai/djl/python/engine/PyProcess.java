@@ -83,6 +83,8 @@ class PyProcess {
     private AtomicInteger processExitedAbruptly;
     // starts and stops the python process, and is held while the model loads
     private final ReentrantLock lifecycleLock = new ReentrantLock();
+    // held by setStarted, and by a stop while it moves restartCount
+    private final Object startedLock = new Object();
     // not lifecycleLock, which is held while the model loads
     private final Object engineMetricsLock = new Object();
     private String engineMetricsLabel;
@@ -572,7 +574,9 @@ class PyProcess {
                 model.setProperty("failed", String.valueOf(failures + 1));
             }
         }
-        restartCount.getAndIncrement();
+        synchronized (startedLock) {
+            restartCount.getAndIncrement();
+        }
         logger.info("Stop process: {}:{}, failure={}", workerId, pid, error);
         if (error) {
             logger.info("Failure count: {}", failures);
@@ -606,13 +610,18 @@ class PyProcess {
     }
 
     void setStarted(boolean started, int id) {
-        if (restartCount.get() == id) {
-            this.started = started;
-            if (started) {
-                latch.countDown();
-            } else {
-                while (latch.getCount() > 0) {
+        // under the lock that a stop moves restartCount with: a reader of a process that is being
+        // replaced, which checked the id just before the stop, would otherwise change the flag or
+        // release the latch of the start that comes next
+        synchronized (startedLock) {
+            if (restartCount.get() == id) {
+                this.started = started;
+                if (started) {
                     latch.countDown();
+                } else {
+                    while (latch.getCount() > 0) {
+                        latch.countDown();
+                    }
                 }
             }
         }
