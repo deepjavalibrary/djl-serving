@@ -13,6 +13,8 @@
 import asyncio
 import logging
 import json
+import os
+import sys
 from typing import Optional, List, AsyncGenerator, Union
 
 from djl_python import Input
@@ -97,6 +99,18 @@ async def handle(
         inputs: Input
 ) -> Optional[Union[Output, AsyncGenerator[Output, None]]]:
     if inputs.is_empty():
+        close_output = inputs.get_property("close_output")
+        if close_output and os.path.exists(close_output):
+            # initialization ends the output of the process a second before it
+            # answers, once: the model server then sees a process that ends just
+            # after its model loaded
+            os.remove(close_output)
+            sys.stdout.flush()
+            sys.stderr.flush()
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, 1)
+            os.dup2(devnull, 2)
+            await asyncio.sleep(1)
         logging.info("empty inference request")
         return None
 

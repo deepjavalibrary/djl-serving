@@ -12,6 +12,8 @@
  */
 package ai.djl.python.engine;
 
+import ai.djl.Device;
+import ai.djl.Model;
 import ai.djl.ModelException;
 import ai.djl.engine.Engine;
 import ai.djl.engine.EngineException;
@@ -27,8 +29,10 @@ import ai.djl.ndarray.types.Shape;
 import ai.djl.repository.zoo.Criteria;
 import ai.djl.repository.zoo.ZooModel;
 import ai.djl.training.util.DownloadUtils;
+import ai.djl.translate.NoopServingTranslatorFactory;
 import ai.djl.translate.NoopTranslator;
 import ai.djl.translate.TranslateException;
+import ai.djl.translate.Translator;
 import ai.djl.util.JsonUtils;
 import ai.djl.util.RandomUtils;
 
@@ -41,6 +45,11 @@ import org.testng.annotations.BeforeClass;
 import org.testng.annotations.Test;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.reflect.Field;
 import java.lang.reflect.Type;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
@@ -49,10 +58,18 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 public class PyEngineTest {
 
@@ -597,6 +614,1132 @@ public class PyEngineTest {
             }
             Assert.assertNotNull(output);
             Assert.assertEquals(output.getCode(), 200);
+        }
+    }
+
+    @Test
+    public void testRestartProcessThatExitsWhileIdle() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel()) {
+            Predictor<Input, Output> predictor = model.newPredictor();
+            try {
+                model.setProperty("retry_threshold", "10");
+                PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+                Input input = new Input();
+                input.add("data", "input");
+                Assert.assertEquals(predictor.predict(input).getCode(), 200);
+
+                ProcessHandle exited = process.getProcessHandle();
+                kill(exited);
+                // no request reaches the dead process: the end of its output, or its exit,
+                // restarts it, once
+                waitFor(
+                        "the restart",
+                        () -> "1".equals(model.getProperty("failed")) && process.isReady());
+                Assert.assertNotEquals(process.getProcessHandle().pid(), exited.pid());
+                Assert.assertEquals(predictor.predict(input).getCode(), 200);
+                Assert.assertEquals(model.getProperty("failed"), "1");
+
+                // a process stopped on purpose is neither counted nor restarted
+                ProcessHandle last = process.getProcessHandle();
+                predictor.close();
+                last.onExit().get(10, TimeUnit.SECONDS);
+                Thread.sleep(2000);
+                Assert.assertEquals(model.getProperty("failed"), "1");
+                Assert.assertNull(process.getProcessHandle());
+            } finally {
+                predictor.close();
+            }
+        }
+    }
+
+    @Test
+    public void testRequestDuringRestartDoesNotRestartAgain() throws Exception {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path barrier = tmp.resolve("start_barrier_" + RandomUtils.nextInt());
+        Files.deleteIfExists(barrier);
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optOption("env", "ECHO_START_BARRIER=" + barrier.toAbsolutePath())
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Input input = new Input();
+            input.add("data", "input");
+            Files.createFile(barrier);
+            try {
+                kill(process.getProcessHandle());
+                waitFor("the restart to begin", () -> "1".equals(model.getProperty("failed")));
+                // the new process waits at the barrier before it listens, so this request reaches
+                // no process, and must neither wait for nor restart the one being started
+                CompletableFuture<Throwable> request =
+                        CompletableFuture.supplyAsync(
+                                () -> {
+                                    try {
+                                        process.predictStandard(input, 10, false);
+                                        return null;
+                                    } catch (Throwable t) {
+                                        return t;
+                                    }
+                                });
+                Throwable failure = request.get(10, TimeUnit.SECONDS);
+                Assert.assertTrue(failure instanceof EngineException, String.valueOf(failure));
+            } finally {
+                Files.deleteIfExists(barrier);
+            }
+            waitFor("the restart", process::isReady);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+        }
+    }
+
+    @Test
+    public void testExitJustAfterARestartIsCountedOnce() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Field lockField = PyProcess.class.getDeclaredField("lifecycleLock");
+            lockField.setAccessible(true);
+            ReentrantLock lock = (ReentrantLock) lockField.get(process);
+            Field futureField = PyProcess.class.getDeclaredField("restartFuture");
+            futureField.setAccessible(true);
+
+            long restartBegan = System.nanoTime();
+            kill(process.getProcessHandle());
+            waitFor(
+                    "the restart",
+                    () -> "1".equals(model.getProperty("failed")) && process.isReady());
+            // the new process dies right after its model loaded, while its restart still holds
+            // the lock and is not done, as when the restart thread is descheduled there
+            lock.lock();
+            try {
+                futureField.set(process, new CompletableFuture<Void>());
+                kill(process.getProcessHandle());
+                // a restart monitor first checks 5 seconds after the restart began, then every
+                // second
+                long checked =
+                        Math.max(
+                                restartBegan + TimeUnit.SECONDS.toNanos(7),
+                                System.nanoTime() + TimeUnit.SECONDS.toNanos(2));
+                while (System.nanoTime() < checked && !process.hasProcessExitedAbruptly()) {
+                    Thread.sleep(50);
+                }
+                // a flag would make the next request count and restart the same death again
+                Assert.assertFalse(process.hasProcessExitedAbruptly());
+            } finally {
+                lock.unlock();
+            }
+            // the end of the output of the process, or its exit, counts the death once and
+            // restarts it
+            waitFor(
+                    "the second restart",
+                    () -> "2".equals(model.getProperty("failed")) && process.isReady());
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "2");
+        }
+    }
+
+    @Test
+    public void testExitJustAfterARestartLoadedTheModelIsRestarted() throws Exception {
+        Path closeOutput = closeOutputFile();
+        try (ZooModel<Input, Output> model = closeOutputCriteria(closeOutput).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Files.createFile(closeOutput);
+            kill(process.getProcessHandle());
+            // the new process ends its output before it answers the model load, so its restart
+            // loads the model with the end of the process already seen. The end of the output
+            // counts it, and restarts the process once the restart is done
+            waitFor(
+                    "the restarts",
+                    () -> "2".equals(model.getProperty("failed")) && process.isReady());
+            Assert.assertFalse(Files.exists(closeOutput));
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "2");
+        } finally {
+            Files.deleteIfExists(closeOutput);
+        }
+    }
+
+    @Test
+    public void testExitJustAfterTheFirstLoadIsRestarted() throws Exception {
+        Path closeOutput = closeOutputFile();
+        Files.createFile(closeOutput);
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optOption("close_output", closeOutput.toAbsolutePath().toString())
+                        .optOption("retry_threshold", "10")
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            // the first process ends its output before it answers the model load
+            waitFor(
+                    "the restart",
+                    () -> "1".equals(model.getProperty("failed")) && process.isReady());
+            Assert.assertFalse(Files.exists(closeOutput));
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        } finally {
+            Files.deleteIfExists(closeOutput);
+        }
+    }
+
+    @Test
+    public void testExitJustAfterTheLoadInAsyncModeIsRestartedByTheConnection() throws Exception {
+        Path closeOutput = closeOutputFile();
+        Files.createFile(closeOutput);
+        try (ZooModel<Input, Output> model =
+                        closeOutputCriteria("async_echo", closeOutput).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            // the end of the output does not restart a process in async mode, so the start
+            // stops the process whose output ended, and the connection's error callback
+            // restarts it
+            waitFor("the restart", process::isReady);
+            Assert.assertFalse(Files.exists(closeOutput));
+        } finally {
+            Files.deleteIfExists(closeOutput);
+        }
+    }
+
+    @Test
+    public void testExitWhileItsOutputStaysOpenIsRestarted() throws Exception {
+        Path outputHolder = outputHolderFile();
+        Path holderPid = Paths.get(outputHolder + ".pid");
+        Files.createFile(outputHolder);
+        ProcessHandle holder = null;
+        try (ZooModel<Input, Output> model = outputHolderCriteria(outputHolder).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            holder = ProcessHandle.of(Long.parseLong(Files.readString(holderPid).trim())).get();
+            ProcessHandle python = process.getProcessHandle();
+            kill(python);
+            // the process the model started keeps the output of the dead process open, so only
+            // the exit of the process tells that it died
+            Assert.assertTrue(holder.isAlive());
+            waitFor(
+                    "the restart",
+                    () -> {
+                        ProcessHandle current = process.getProcessHandle();
+                        return current != null
+                                && current.pid() != python.pid()
+                                && process.isReady();
+                    });
+            Assert.assertEquals(model.getProperty("failed"), "1");
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        } finally {
+            if (holder != null) {
+                holder.destroyForcibly();
+            }
+            Files.deleteIfExists(outputHolder);
+            Files.deleteIfExists(holderPid);
+        }
+    }
+
+    @Test
+    public void testExitCallbackRunsOutsideTheCommonPool() throws Exception {
+        Path outputHolder = outputHolderFile();
+        Path holderPid = Paths.get(outputHolder + ".pid");
+        Files.createFile(outputHolder);
+        ProcessHandle holder = null;
+        try (ZooModel<Input, Output> model = outputHolderCriteria(outputHolder).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            holder = ProcessHandle.of(Long.parseLong(Files.readString(holderPid).trim())).get();
+            ProcessHandle python = process.getProcessHandle();
+            Field field = PyProcess.class.getDeclaredField("lifecycleLock");
+            field.setAccessible(true);
+            ReentrantLock lock = (ReentrantLock) field.get(process);
+            lock.lock();
+            try {
+                kill(python);
+                // the output of the dead process stays open, so only the callback of its exit
+                // runs onProcessExit. It waits for the lock here, as it does for as long as a start
+                // of the same process holds it, and /ping runs on the common pool
+                Thread exit = waitForThreadIn("onProcessExit");
+                Assert.assertFalse(exit instanceof ForkJoinWorkerThread, exit.getName());
+            } finally {
+                lock.unlock();
+            }
+            waitFor(
+                    "the restart",
+                    () -> {
+                        ProcessHandle current = process.getProcessHandle();
+                        return current != null
+                                && current.pid() != python.pid()
+                                && process.isReady();
+                    });
+        } finally {
+            if (holder != null) {
+                holder.destroyForcibly();
+            }
+            Files.deleteIfExists(outputHolder);
+            Files.deleteIfExists(holderPid);
+        }
+    }
+
+    @Test
+    public void testLateReaderOfADeadProcessLeavesItsRestartAlone() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Field field = PyProcess.class.getDeclaredField("latch");
+            field.setAccessible(true);
+            CountDownLatch paused = new CountDownLatch(1);
+            CountDownLatch resume = new CountDownLatch(1);
+            AtomicBoolean first = new AtomicBoolean(true);
+            // the latch of the start that is done. The first reader that reads it at the end of
+            // the output is held there, as a reader descheduled after it checked the id of its
+            // process
+            CountDownLatch done =
+                    new CountDownLatch(0) {
+
+                        /** {@inheritDoc} */
+                        @Override
+                        public long getCount() {
+                            if (first.getAndSet(false)) {
+                                paused.countDown();
+                                try {
+                                    resume.await(60, TimeUnit.SECONDS);
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                }
+                                // as a latch not released yet, so that the reader releases the
+                                // latch it finds next
+                                return 1;
+                            }
+                            return super.getCount();
+                        }
+                    };
+            field.set(process, done);
+            ProcessHandle python = process.getProcessHandle();
+            kill(python);
+            Assert.assertTrue(paused.await(10, TimeUnit.SECONDS));
+            // the other reader or the exit callback restarts the process, unless the stop waits
+            // for the held reader
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            while (field.get(process) == done && System.nanoTime() < deadline) {
+                Thread.sleep(50);
+            }
+            resume.countDown();
+            // a reader that released the latch of the next start would make that start wait for
+            // its process to end, as one that never started, and count the failure a second time
+            waitFor(
+                    "the restart",
+                    () -> {
+                        ProcessHandle current = process.getProcessHandle();
+                        return current != null
+                                && current.pid() != python.pid()
+                                && process.isReady();
+                    });
+            Assert.assertEquals(model.getProperty("failed"), "1");
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        }
+    }
+
+    @Test
+    public void testFailedRequestDoesNotWaitForAnotherRestart() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            int id = process.getRestartCount();
+            Field field = PyProcess.class.getDeclaredField("lifecycleLock");
+            field.setAccessible(true);
+            ReentrantLock lock = (ReentrantLock) field.get(process);
+
+            // a request interrupted while it waits for the lock gives up, and keeps the interrupt
+            AtomicBoolean gaveUp = new AtomicBoolean();
+            Thread waiting =
+                    new Thread(
+                            () ->
+                                    gaveUp.set(
+                                            !process.restartFailedProcess(id)
+                                                    && Thread.currentThread().isInterrupted()));
+            lock.lock();
+            try {
+                waiting.start();
+                waitFor("the request to wait for the lock", lock::hasQueuedThreads);
+                waiting.interrupt();
+                waiting.join(10000);
+            } finally {
+                lock.unlock();
+            }
+            Assert.assertTrue(gaveUp.get());
+            Assert.assertNull(model.getProperty("failed"));
+            Assert.assertTrue(process.isReady());
+
+            lock.lock();
+            try {
+                // a request fails on the process while another thread holds the lock
+                CompletableFuture<Boolean> request =
+                        CompletableFuture.supplyAsync(() -> process.restartFailedProcess(id));
+                waitFor("the request to wait for the lock", lock::hasQueuedThreads);
+                // which stops the process, and keeps the lock as a restart does while it loads
+                process.stopPythonProcess(true);
+                Assert.assertFalse(request.get(10, TimeUnit.SECONDS));
+            } finally {
+                lock.unlock();
+            }
+            Assert.assertEquals(model.getProperty("failed"), "1");
+            Assert.assertNull(process.getProcessHandle());
+
+            // a request that gets the lock after the process was stopped does not stop it again
+            int next = process.getRestartCount();
+            Field count = PyProcess.class.getDeclaredField("restartCount");
+            count.setAccessible(true);
+            CompletableFuture<Boolean> request;
+            lock.lock();
+            try {
+                request = CompletableFuture.supplyAsync(() -> process.restartFailedProcess(next));
+                waitFor("the request to wait for the lock", lock::hasQueuedThreads);
+                // the process is stopped, as stopPythonProcess does under the lock, and the lock
+                // is released at once, so the request gets it with its process already stopped
+                ((AtomicInteger) count.get(process)).incrementAndGet();
+            } finally {
+                lock.unlock();
+            }
+            Assert.assertFalse(request.get(10, TimeUnit.SECONDS));
+            Assert.assertEquals(process.getRestartCount(), next + 1);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        }
+    }
+
+    @Test
+    public void testFailedRequestWaitsForTheLockWhileItsProcessIsCurrent() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            int id = process.getRestartCount();
+            Field field = PyProcess.class.getDeclaredField("lifecycleLock");
+            field.setAccessible(true);
+            ReentrantLock lock = (ReentrantLock) field.get(process);
+            CompletableFuture<Boolean> request;
+            lock.lock();
+            try {
+                request = CompletableFuture.supplyAsync(() -> process.restartFailedProcess(id));
+                waitFor("the request to wait for the lock", lock::hasQueuedThreads);
+                // longer than one wait for the lock: the request keeps waiting while its process
+                // has not been stopped
+                Thread.sleep(500);
+                Assert.assertFalse(request.isDone());
+            } finally {
+                lock.unlock();
+            }
+            Assert.assertTrue(request.get(10, TimeUnit.SECONDS));
+            waitFor("the restart", process::isReady);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        }
+    }
+
+    @Test
+    public void testProcessExitInMpiModeIsLeftToTheNextRequest()
+            throws IOException, ModelException {
+        try (Model model = Model.newInstance("mpi", Device.cpu(), "Python")) {
+            model.load(Paths.get("src/test/resources/echo"));
+            PyEnv pyEnv = new PyEnv(true);
+            pyEnv.setTensorParallelDegree(1);
+            PyProcess process = new PyProcess(model, pyEnv, 0);
+            process.onProcessExit(process.getRestartCount());
+            Assert.assertEquals(process.getRestartCount(), 0);
+            Assert.assertNull(model.getProperty("failed"));
+        }
+    }
+
+    @Test
+    public void testRestartInMpiModeKeepsItsMonitor() throws Exception {
+        try (Model model = Model.newInstance("mpi", Device.cpu(), "Python")) {
+            model.load(Paths.get("src/test/resources/echo"));
+            PyEnv pyEnv = new PyEnv(true);
+            pyEnv.setTensorParallelDegree(1);
+            PyProcess process = new PyProcess(model, pyEnv, 0);
+            try {
+                waitFor(
+                        "earlier restart monitors to end",
+                        () -> threadIn("monitorRestart") == null);
+                // the end of the output of an MPI process does not restart it, so the monitor
+                // flags a new process that dies before its restart is done, for the next request
+                Assert.assertTrue(process.restartFailedProcess(process.getRestartCount()));
+                Thread monitor = waitForThreadIn("monitorRestart");
+                Assert.assertFalse(monitor instanceof ForkJoinWorkerThread, monitor.getName());
+            } finally {
+                process.cleanUp();
+            }
+        }
+    }
+
+    @Test
+    public void testExitCode() throws IOException, InterruptedException {
+        Process exited = new ProcessBuilder("python3", "-c", "import sys; sys.exit(3)").start();
+        Assert.assertTrue(exited.waitFor(10, TimeUnit.SECONDS));
+        Assert.assertEquals(PyProcess.exitCode(exited), "3");
+
+        Process running =
+                new ProcessBuilder("python3", "-c", "import time; time.sleep(60)").start();
+        try {
+            Assert.assertEquals(PyProcess.exitCode(running), "unknown");
+            // an interrupted caller gets no code without waiting, and keeps the interrupt
+            Thread.currentThread().interrupt();
+            Assert.assertEquals(PyProcess.exitCode(running), "unknown");
+            Assert.assertTrue(Thread.interrupted());
+        } finally {
+            running.destroyForcibly();
+        }
+        Assert.assertEquals(PyProcess.exitCode(null), "unknown");
+    }
+
+    @Test
+    public void testRetryRestartThatFails() throws Exception {
+        Path failInit = failInitFile();
+        try (ZooModel<Input, Output> model = failInitCriteria(failInit).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "5");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Files.writeString(failInit, "once");
+            kill(process.getProcessHandle());
+            // the crash and the start that fails are two failures
+            waitFor("the failed start", () -> "2".equals(model.getProperty("failed")));
+            // an abrupt exit seen during the failed start, as the restart monitor and the output
+            // of an MPI process report one, must not restart the process the next start brings up
+            Field field = PyProcess.class.getDeclaredField("processExitedAbruptly");
+            field.setAccessible(true);
+            ((AtomicInteger) field.get(process)).set(1);
+            // and the next start works
+            waitFor("the retry", process::isReady);
+            Assert.assertFalse(Files.exists(failInit));
+            Assert.assertFalse(process.isModelUnrecoverable());
+            Assert.assertFalse(process.hasProcessExitedAbruptly());
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertEquals(model.getProperty("failed"), "2");
+        } finally {
+            Files.deleteIfExists(failInit);
+        }
+    }
+
+    @Test
+    public void testFailureIsCountedBeforeTheProcessIsStopped() throws Exception {
+        CountDownLatch counting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        NDManager manager = Engine.getEngine("Python").newBaseManager(Device.cpu());
+        PyModel model =
+                new PyModel("count", manager) {
+
+                    /** {@inheritDoc} */
+                    @Override
+                    public void setProperty(String key, String value) {
+                        if ("failed".equals(key)) {
+                            counting.countDown();
+                            try {
+                                release.await(10, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        super.setProperty(key, value);
+                    }
+                };
+        try {
+            PyProcess process = new PyProcess(model, new PyEnv(false), -1);
+            CompletableFuture<Void> stop =
+                    CompletableFuture.runAsync(() -> process.stopPythonProcess(true));
+            Assert.assertTrue(counting.await(10, TimeUnit.SECONDS));
+            // restartFailedProcess returns once restartCount moves, and its caller then reads
+            // the failure count, so restartCount must not move before the failure is counted
+            Assert.assertEquals(process.getRestartCount(), 0);
+            release.countDown();
+            stop.get(10, TimeUnit.SECONDS);
+            Assert.assertEquals(process.getRestartCount(), 1);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        } finally {
+            release.countDown();
+            model.close();
+        }
+    }
+
+    @Test
+    public void testFailuresOfWorkersOfOneModelAreAllCounted() throws Exception {
+        CountDownLatch counting = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicBoolean first = new AtomicBoolean(true);
+        NDManager manager = Engine.getEngine("Python").newBaseManager(Device.cpu());
+        PyModel model =
+                new PyModel("count", manager) {
+
+                    /** {@inheritDoc} */
+                    @Override
+                    public void setProperty(String key, String value) {
+                        if ("failed".equals(key) && first.getAndSet(false)) {
+                            counting.countDown();
+                            try {
+                                release.await(10, TimeUnit.SECONDS);
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        super.setProperty(key, value);
+                    }
+                };
+        try {
+            PyProcess one = new PyProcess(model, new PyEnv(false), -1);
+            PyProcess two = new PyProcess(model, new PyEnv(false), -1);
+            CompletableFuture<Void> stop =
+                    CompletableFuture.runAsync(() -> one.stopPythonProcess(true));
+            Assert.assertTrue(counting.await(10, TimeUnit.SECONDS));
+            // another worker of the model fails while the first failure is being counted
+            Thread other = new Thread(() -> two.stopPythonProcess(true));
+            other.start();
+            Field field = PyProcess.class.getDeclaredField("FAILURE_COUNT_LOCK");
+            field.setAccessible(true);
+            Object lock = field.get(null);
+            waitFor(
+                    "the second failure to wait or finish",
+                    () -> !other.isAlive() || isBlockedOn(other, lock));
+            release.countDown();
+            stop.get(10, TimeUnit.SECONDS);
+            other.join(10000);
+            Assert.assertFalse(other.isAlive());
+            Assert.assertEquals(model.getProperty("failed"), "2");
+        } finally {
+            release.countDown();
+            model.close();
+        }
+    }
+
+    @Test
+    public void testInterruptedRetryMakesTheProcessUnrecoverable() throws Exception {
+        Path failInit = failInitFile();
+        try (ZooModel<Input, Output> model = failInitCriteria(failInit).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "100");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Files.writeString(failInit, "always");
+            kill(process.getProcessHandle());
+            // interrupt the restart while it waits between two starts; an interrupt that lands
+            // in a start fails that start instead, so try again
+            waitFor(
+                    "the interrupted restart",
+                    () -> {
+                        Thread retry = retryWait();
+                        if (retry != null) {
+                            retry.interrupt();
+                        }
+                        return process.isModelUnrecoverable();
+                    });
+            // and the retries stop
+            int failed = model.intProperty("failed", 0);
+            Thread.sleep(3000);
+            Assert.assertEquals(model.intProperty("failed", 0), failed);
+            Assert.assertFalse(process.isReady());
+        } finally {
+            Files.deleteIfExists(failInit);
+        }
+    }
+
+    @Test
+    public void testErrorInRetryMakesTheProcessUnrecoverable() throws Exception {
+        AtomicBoolean fail = new AtomicBoolean();
+        NDManager manager = Engine.getEngine("Python").newBaseManager(Device.cpu());
+        PyModel model =
+                new PyModel("error", manager) {
+
+                    /** {@inheritDoc} */
+                    @Override
+                    public Path getModelPath() {
+                        if (fail.get()) {
+                            // an Error, which the start does not turn into an EngineException
+                            throw new AssertionError("model path unavailable");
+                        }
+                        return super.getModelPath();
+                    }
+                };
+        try {
+            model.load(Paths.get("src/test/resources/echo"));
+            model.setProperty("retry_threshold", "100");
+            Translator<Input, Output> translator =
+                    new NoopServingTranslatorFactory()
+                            .newInstance(Input.class, Output.class, model, Collections.emptyMap());
+            try (Predictor<Input, Output> predictor =
+                    model.newPredictor(translator, Device.cpu())) {
+                PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+                fail.set(true);
+                kill(process.getProcessHandle());
+                // the crash and the start that fails are counted, and no retry follows
+                waitFor("the failed restart", process::isModelUnrecoverable);
+                Assert.assertEquals(model.getProperty("failed"), "2");
+                Assert.assertFalse(process.isReady());
+                fail.set(false);
+            }
+        } finally {
+            fail.set(false);
+            model.close();
+        }
+    }
+
+    @Test
+    public void testRestartRunsOutsideTheCommonPool() throws Exception {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path barrier = tmp.resolve("start_barrier_" + RandomUtils.nextInt());
+        Files.deleteIfExists(barrier);
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optOption("env", "ECHO_START_BARRIER=" + barrier.toAbsolutePath())
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Files.createFile(barrier);
+            try {
+                kill(process.getProcessHandle());
+                // the restart holds its thread while the new process waits at the barrier, and
+                // /ping runs on the common pool
+                Thread restart = waitForThreadIn("restartPythonProcess");
+                Assert.assertFalse(restart instanceof ForkJoinWorkerThread, restart.getName());
+            } finally {
+                Files.deleteIfExists(barrier);
+            }
+            waitFor("the restart", process::isReady);
+        }
+    }
+
+    @Test
+    public void testInitFailureOutsideTheRetriesIsUnrecoverable() throws Exception {
+        Path failInit = failInitFile();
+        try (ZooModel<Input, Output> model = failInitCriteria(failInit).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            // a start outside the restart retries, as the async-mode and MPI restarts make
+            process.stopPythonProcess(false);
+            Files.writeString(failInit, "always");
+            Assert.assertThrows(EngineException.class, process::startPythonProcess);
+            Assert.assertTrue(process.isModelUnrecoverable());
+        } finally {
+            Files.deleteIfExists(failInit);
+        }
+    }
+
+    @Test
+    public void testRestartGivesUpAfterRetryThreshold() throws Exception {
+        Path failInit = failInitFile();
+        try (ZooModel<Input, Output> model = failInitCriteria(failInit).loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "2");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Files.writeString(failInit, "always");
+            kill(process.getProcessHandle());
+            // the crash and two failed starts exceed the threshold, where the model is failed
+            waitFor("the retries to stop", process::isModelUnrecoverable);
+            Assert.assertEquals(model.getProperty("failed"), "3");
+            Thread.sleep(3000);
+            Assert.assertEquals(model.getProperty("failed"), "3");
+            Assert.assertFalse(process.isReady());
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertThrows(EngineException.class, () -> predictor.predict(input));
+        } finally {
+            Files.deleteIfExists(failInit);
+        }
+    }
+
+    @Test
+    public void testExitAfterEveryStartStopsAtRetryThreshold() throws Exception {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path exitAfterLoad = tmp.resolve("exit_after_load_" + RandomUtils.nextInt());
+        Files.deleteIfExists(exitAfterLoad);
+        // every process of the echo model exits just after its model loaded while this file
+        // exists
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optOption("exit_after_load", exitAfterLoad.toAbsolutePath().toString())
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "2");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Input input = new Input();
+            input.add("data", "input");
+            // a request that is done does not keep the exits after it from counting as idle
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Files.createFile(exitAfterLoad);
+            kill(process.getProcessHandle());
+            // the kill and the exit after the first restart are restarted. The exit after the
+            // second restart exceeds the threshold, and is not
+            waitFor("the restarts to stop", process::isModelUnrecoverable);
+            Assert.assertEquals(model.getProperty("failed"), "3");
+            Thread.sleep(3000);
+            Assert.assertEquals(model.getProperty("failed"), "3");
+            Assert.assertNull(process.getProcessHandle());
+            Assert.assertThrows(EngineException.class, () -> predictor.predict(input));
+        } finally {
+            Files.deleteIfExists(exitAfterLoad);
+        }
+    }
+
+    @Test
+    public void testExitDuringARequestIsRestartedPastRetryThreshold() throws Exception {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path wait = tmp.resolve("wait_" + RandomUtils.nextInt());
+        Path waiting = Paths.get(wait + ".waiting");
+        Files.deleteIfExists(waiting);
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            ProcessHandle first = process.getProcessHandle();
+            Files.createFile(wait);
+            Input waitingInput = new Input();
+            waitingInput.add("wait", wait.toAbsolutePath().toString());
+            CompletableFuture<Throwable> request =
+                    CompletableFuture.supplyAsync(
+                            () -> {
+                                try {
+                                    predictor.predict(waitingInput);
+                                    return null;
+                                } catch (Throwable t) {
+                                    return t;
+                                }
+                            });
+            try {
+                waitFor("the request to wait", () -> Files.exists(waiting));
+                // the stop of the process ends the request, which can then give up before the
+                // stop returns, as when the stopping thread is descheduled: the kill of the
+                // process waits for that, so a request must count as running from before the stop
+                CountDownLatch requestDone = new CountDownLatch(1);
+                request.whenComplete((r, t) -> requestDone.countDown());
+                Field processField = PyProcess.class.getDeclaredField("process");
+                processField.setAccessible(true);
+                Process live = (Process) processField.get(process);
+                processField.set(process, new KillAfter(live, requestDone));
+                // an exit seen by the end of the process output, or its exit callback, before
+                // the request the process runs sees it. The default threshold (0) is exceeded by
+                // this failure, and the process is restarted as a crash during a request is
+                process.onProcessExit(process.getRestartCount());
+                Assert.assertFalse(process.isModelUnrecoverable());
+            } finally {
+                Files.deleteIfExists(wait);
+            }
+            Throwable failure = request.get(30, TimeUnit.SECONDS);
+            Assert.assertTrue(failure instanceof EngineException, String.valueOf(failure));
+            waitFor("the restart", process::isReady);
+            Assert.assertNotEquals(process.getProcessHandle().pid(), first.pid());
+            Assert.assertEquals(model.getProperty("failed"), "1");
+            Input input = new Input();
+            input.add("data", "input");
+            Assert.assertEquals(predictor.predict(input).getCode(), 200);
+            Assert.assertFalse(process.isModelUnrecoverable());
+        } finally {
+            Files.deleteIfExists(wait);
+            Files.deleteIfExists(waiting);
+        }
+    }
+
+    @Test
+    public void testCloseStopsRestartRetries() throws Exception {
+        Path failInit = failInitFile();
+        try (ZooModel<Input, Output> model = failInitCriteria(failInit).loadModel()) {
+            Predictor<Input, Output> predictor = model.newPredictor();
+            try {
+                model.setProperty("retry_threshold", "100");
+                PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+                Files.writeString(failInit, "always");
+                kill(process.getProcessHandle());
+                waitFor("the retries", () -> model.intProperty("failed", 0) >= 3);
+                predictor.close();
+                // closing stops the retries long before they are exhausted
+                int failed = model.intProperty("failed", 0);
+                Assert.assertTrue(failed < 10, "failures: " + failed);
+                Assert.assertFalse(process.isModelUnrecoverable());
+                Thread.sleep(3000);
+                Assert.assertEquals(model.intProperty("failed", 0), failed);
+                Assert.assertNull(process.getProcessHandle());
+            } finally {
+                predictor.close();
+            }
+        } finally {
+            Files.deleteIfExists(failInit);
+        }
+    }
+
+    @Test
+    public void testProcessExitInAsyncModeIsLeftToTheConnection() throws Exception {
+        Criteria<Input, Output> criteria =
+                Criteria.builder()
+                        .setTypes(Input.class, Output.class)
+                        .optModelPath(Paths.get("src/test/resources/async_echo"))
+                        .optEngine("Python")
+                        .build();
+        try (ZooModel<Input, Output> model = criteria.loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            ProcessHandle handle = process.getProcessHandle();
+            process.onProcessExit(process.getRestartCount());
+            Assert.assertNull(model.getProperty("failed"));
+            Assert.assertEquals(process.getProcessHandle(), handle);
+            Assert.assertTrue(process.isReady());
+        }
+    }
+
+    private static Path failInitFile() throws IOException {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path failInit = tmp.resolve("fail_init_" + RandomUtils.nextInt());
+        Files.deleteIfExists(failInit);
+        return failInit;
+    }
+
+    private static Criteria<Input, Output> failInitCriteria(Path failInit) {
+        // the echo model's initialization crashes while this file exists
+        return Criteria.builder()
+                .setTypes(Input.class, Output.class)
+                .optModelPath(Paths.get("src/test/resources/echo"))
+                .optOption("fail_init", failInit.toAbsolutePath().toString())
+                .optEngine("Python")
+                .build();
+    }
+
+    private static Path closeOutputFile() throws IOException {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path closeOutput = tmp.resolve("close_output_" + RandomUtils.nextInt());
+        Files.deleteIfExists(closeOutput);
+        return closeOutput;
+    }
+
+    private static Criteria<Input, Output> closeOutputCriteria(Path closeOutput) {
+        return closeOutputCriteria("echo", closeOutput);
+    }
+
+    private static Criteria<Input, Output> closeOutputCriteria(String model, Path closeOutput) {
+        // the model's initialization ends the output of its process, once, while this file exists
+        return Criteria.builder()
+                .setTypes(Input.class, Output.class)
+                .optModelPath(Paths.get("src/test/resources", model))
+                .optOption("close_output", closeOutput.toAbsolutePath().toString())
+                .optEngine("Python")
+                .build();
+    }
+
+    private static Path outputHolderFile() throws IOException {
+        Path tmp = Files.createDirectories(Paths.get("build/tmp"));
+        Path outputHolder = tmp.resolve("output_holder_" + RandomUtils.nextInt());
+        Files.deleteIfExists(outputHolder);
+        Files.deleteIfExists(Paths.get(outputHolder + ".pid"));
+        return outputHolder;
+    }
+
+    private static Criteria<Input, Output> outputHolderCriteria(Path outputHolder) {
+        // the echo model's initialization starts, once, a process that shares the output of its
+        // process and outlives it, while this file exists
+        return Criteria.builder()
+                .setTypes(Input.class, Output.class)
+                .optModelPath(Paths.get("src/test/resources/echo"))
+                .optOption("output_holder", outputHolder.toAbsolutePath().toString())
+                .optEngine("Python")
+                .build();
+    }
+
+    private static boolean isBlockedOn(Thread thread, Object lock) {
+        ThreadInfo info = ManagementFactory.getThreadMXBean().getThreadInfo(thread.getId());
+        return info != null
+                && info.getThreadState() == Thread.State.BLOCKED
+                && info.getLockInfo() != null
+                && info.getLockInfo().getIdentityHashCode() == System.identityHashCode(lock);
+    }
+
+    /** Returns the thread that waits in restartPythonProcess between two starts, or null. */
+    private static Thread retryWait() {
+        for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
+            StackTraceElement[] stack = entry.getValue();
+            int i = 0;
+            while (i < stack.length && Thread.class.getName().equals(stack[i].getClassName())) {
+                ++i;
+            }
+            if (i > 0
+                    && i < stack.length
+                    && stack[0].getMethodName().startsWith("sleep")
+                    && PyProcess.class.getName().equals(stack[i].getClassName())
+                    && "restartPythonProcess".equals(stack[i].getMethodName())) {
+                return entry.getKey();
+            }
+        }
+        return null;
+    }
+
+    /** Returns a thread that runs the given method of PyProcess, or null. */
+    private static Thread threadIn(String method) {
+        for (Map.Entry<Thread, StackTraceElement[]> entry : Thread.getAllStackTraces().entrySet()) {
+            for (StackTraceElement frame : entry.getValue()) {
+                if (PyProcess.class.getName().equals(frame.getClassName())
+                        && method.equals(frame.getMethodName())) {
+                    return entry.getKey();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Thread waitForThreadIn(String method) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (System.nanoTime() < deadline) {
+            Thread thread = threadIn(method);
+            if (thread != null) {
+                return thread;
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("No thread runs " + method);
+    }
+
+    private static void kill(ProcessHandle process) throws Exception {
+        Assert.assertTrue(process.destroyForcibly());
+        process.onExit().get(10, TimeUnit.SECONDS);
+    }
+
+    private static void waitFor(String what, BooleanSupplier condition)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (!condition.getAsBoolean()) {
+            if (System.nanoTime() > deadline) {
+                Assert.fail("Timed out waiting for " + what);
+            }
+            Thread.sleep(50);
+        }
+    }
+
+    /** A process whose forced kill waits for a latch, up to 30 seconds. */
+    private static final class KillAfter extends Process {
+
+        private final Process process;
+        private final CountDownLatch latch;
+
+        KillAfter(Process process, CountDownLatch latch) {
+            this.process = process;
+            this.latch = latch;
+        }
+
+        @Override
+        public Process destroyForcibly() {
+            try {
+                latch.await(30, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return process.destroyForcibly();
+        }
+
+        @Override
+        public void destroy() {
+            process.destroy();
+        }
+
+        @Override
+        public OutputStream getOutputStream() {
+            return process.getOutputStream();
+        }
+
+        @Override
+        public InputStream getInputStream() {
+            return process.getInputStream();
+        }
+
+        @Override
+        public InputStream getErrorStream() {
+            return process.getErrorStream();
+        }
+
+        @Override
+        public int waitFor() throws InterruptedException {
+            return process.waitFor();
+        }
+
+        @Override
+        public boolean waitFor(long timeout, TimeUnit unit) throws InterruptedException {
+            return process.waitFor(timeout, unit);
+        }
+
+        @Override
+        public int exitValue() {
+            return process.exitValue();
+        }
+
+        @Override
+        public boolean isAlive() {
+            return process.isAlive();
+        }
+
+        @Override
+        public long pid() {
+            return process.pid();
+        }
+
+        @Override
+        public ProcessHandle toHandle() {
+            return process.toHandle();
         }
     }
 }

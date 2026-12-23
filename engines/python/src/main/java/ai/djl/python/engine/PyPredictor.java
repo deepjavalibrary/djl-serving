@@ -168,4 +168,8 @@ class PyPredictor<I, O> extends Predictor<I, O> {
         super.close();
         process.cleanUp();
     }
+
+    PyProcess getProcess() {
+        return process;
+    }
 }

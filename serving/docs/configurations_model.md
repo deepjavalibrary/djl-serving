@@ -58,7 +58,9 @@ option.disablePerSessionThreads=true
 option.ortDevice=TensorRT/ROCM/CoreML
 
 # Python model options
-# Mark model as failure after python process crashing 10 times
+# Mark model as failed once its python process fails more than 10 times: a crash, an exit,
+# or a restart that fails. Past that, outside async and MPI mode, a process that exits while
+# idle is not restarted
 retry_threshold=10
 
 option.pythonExecutable=python3
