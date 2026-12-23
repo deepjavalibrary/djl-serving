@@ -81,6 +81,8 @@ class PyProcess {
     private RollingBatch rollingBatch;
     private AsyncRequestManager asyncRequestManager;
     private AtomicInteger processExitedAbruptly;
+    // calls of predictStandard that run
+    private final AtomicInteger requests = new AtomicInteger();
     // starts and stops the python process, and is held while the model loads
     private final ReentrantLock lifecycleLock = new ReentrantLock();
     // held by setStarted, and by a stop while it moves restartCount
@@ -201,6 +203,7 @@ class PyProcess {
 
     Output predictStandard(Input inputs, int timeout, boolean initialLoad) {
         int id = readyId;
+        requests.incrementAndGet();
         try {
             if (inputs.getProperty("handler", null) == null) {
                 String handler = pyEnv.getHandler();
@@ -258,6 +261,8 @@ class PyProcess {
                 throw (EngineException) e;
             }
             throw new EngineException(e);
+        } finally {
+            requests.decrementAndGet();
         }
     }
 
@@ -285,6 +290,8 @@ class PyProcess {
                         if (id != restartCount.get()) {
                             return false;
                         }
+                        // before the stop, which ends a request that waits for the process
+                        boolean idle = requests.get() == 0;
                         if (exited) {
                             logger.warn(
                                     "Python process {} exited unexpectedly with code {}",
@@ -292,6 +299,14 @@ class PyProcess {
                                     exitCode(process));
                         }
                         stopPythonProcess(true);
+                        if (exited && idle && isRetryExhausted()) {
+                            // a process that dies again after every start would be restarted
+                            // without end. An exit during a request is restarted as a crash
+                            // during a request is, which the threshold does not stop
+                            modelUnrecoverable = true;
+                            logger.error("Python process exited, no retry left");
+                            return false;
+                        }
                         logger.info("Restart python process ...");
                         int stopped = restartCount.get();
                         restartFuture =
@@ -391,6 +406,11 @@ class PyProcess {
      * would otherwise leave the worker failing every request while {@code /ping} reports healthy.
      * Async mode restarts through the connection's error callback, and MPI mode through {@link
      * #hasProcessExitedAbruptly()}, so both are left to those paths.
+     *
+     * <p>Once the failures exceed the model's {@code retry_threshold}, a process that exits while
+     * no request runs is left stopped and unrecoverable, as one whose starts keep failing is, so
+     * its worker terminates on the next request. An exit while a request runs is restarted, as a
+     * crash during a request is.
      *
      * @param id the {@code restartCount} the process was started with
      */

@@ -18,6 +18,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures.process import BrokenProcessPool
 
@@ -77,6 +78,20 @@ def handle(inputs: Input):
         with open(output_holder, "w") as f:
             f.write(str(holder.pid))
         os.replace(output_holder, output_holder + ".pid")
+    exit_after_load = inputs.get_property("exit_after_load")
+    if exit_after_load and inputs.is_empty() and os.path.exists(
+            exit_after_load):
+        # while the test holds this file, every process exits 0.2 s after
+        # its initialization, which answers first
+        threading.Timer(0.2, os._exit, args=(7, )).start()
+    if inputs.contains_key("wait"):
+        # the request waits while the test holds this file, and leaves the
+        # file's name + ".waiting" once it waits
+        wait = inputs.get_as_string("wait")
+        with open(wait + ".waiting", "w"):
+            pass
+        while os.path.exists(wait):
+            time.sleep(0.05)
     if inputs.contains_key("exception"):
         ex = inputs.get_as_string("exception")
         raise ValueError(ex)
