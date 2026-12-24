@@ -35,14 +35,29 @@ import java.util.Scanner;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 
 class PyProcess {
 
     static final Logger logger = LoggerFactory.getLogger(PyProcess.class);
     static final Logger MODEL_METRIC = LoggerFactory.getLogger("model_metric");
+
+    private static final long RETRY_DELAY_MILLIS = 1000;
+    // the workers of a model share its failure count
+    private static final Object FAILURE_COUNT_LOCK = new Object();
+    // not the common pool, which /ping uses: a restart holds its thread while the model loads
+    private static final ExecutorService RESTARTS =
+            Executors.newCachedThreadPool(
+                    r -> {
+                        Thread t = Executors.defaultThreadFactory().newThread(r);
+                        t.setDaemon(true);
+                        return t;
+                    });
 
     private PyEnv pyEnv;
     private Model model;
@@ -56,13 +71,23 @@ class PyProcess {
     private volatile boolean started; // NOPMD
     private volatile boolean modelLoaded; // NOPMD
     private volatile boolean modelUnrecoverable; // NOPMD
+    // the restartCount of the process that last became ready to serve requests
+    private volatile int readyId = -1; // NOPMD
+    // set while restartPythonProcess starts a process, which decides modelUnrecoverable itself
+    private volatile boolean retryingStart; // NOPMD
     private AtomicInteger restartCount;
     private CompletableFuture<Void> restartFuture;
     private boolean passiveWorkersMode;
     private RollingBatch rollingBatch;
     private AsyncRequestManager asyncRequestManager;
     private AtomicInteger processExitedAbruptly;
-    // not this: startPythonProcess keeps the monitor of this while the model loads
+    // calls of predictStandard that run
+    private final AtomicInteger requests = new AtomicInteger();
+    // starts and stops the python process, and is held while the model loads
+    private final ReentrantLock lifecycleLock = new ReentrantLock();
+    // held by setStarted, and by a stop while it moves restartCount
+    private final Object startedLock = new Object();
+    // not lifecycleLock, which is held while the model loads
     private final Object engineMetricsLock = new Object();
     private String engineMetricsLabel;
 
@@ -177,6 +202,8 @@ class PyProcess {
     }
 
     Output predictStandard(Input inputs, int timeout, boolean initialLoad) {
+        int id = readyId;
+        requests.incrementAndGet();
         try {
             if (inputs.getProperty("handler", null) == null) {
                 String handler = pyEnv.getHandler();
@@ -222,19 +249,195 @@ class PyProcess {
             return output;
         } catch (Throwable e) { // use Throwable to workaround spotbug false alarm
             logger.error("predict[init={}] exception: {}", initialLoad, e.getClass().getName());
-            stopPythonProcess(!initialLoad);
-            if (!initialLoad) {
-                logger.info("Restart python process ...");
-                restartFuture = CompletableFuture.runAsync(this::startPythonProcess);
-                CompletableFuture.runAsync(this::monitorRestart);
+            if (initialLoad) {
+                stopPythonProcess(false);
+                if (!retryingStart) {
+                    modelUnrecoverable = true;
+                }
             } else {
-                modelUnrecoverable = true;
+                restartFailedProcess(id);
             }
             if (e instanceof EngineException) {
                 throw (EngineException) e;
             }
             throw new EngineException(e);
+        } finally {
+            requests.decrementAndGet();
         }
+    }
+
+    /**
+     * Stops the python process as failed and starts a new one in the background.
+     *
+     * <p>The failure counts toward the model's {@code retry_threshold}. Nothing happens once the
+     * process {@code id} has been stopped, so a crash that both a request and the end of the
+     * process output see is counted and restarted once, and the caller never waits for a restart
+     * that another thread started.
+     *
+     * @param id the {@code restartCount} of the failed process
+     * @return true if this call restarted the process
+     */
+    boolean restartFailedProcess(int id) {
+        return restartFailedProcess(id, false);
+    }
+
+    private boolean restartFailedProcess(int id, boolean exited) {
+        try {
+            // restartCount only grows, so a stopped process stays stopped
+            while (id == restartCount.get()) {
+                if (lifecycleLock.tryLock(100, TimeUnit.MILLISECONDS)) {
+                    try {
+                        if (id != restartCount.get()) {
+                            return false;
+                        }
+                        // before the stop, which ends a request that waits for the process
+                        boolean idle = requests.get() == 0;
+                        if (exited) {
+                            logger.warn(
+                                    "Python process {} exited unexpectedly with code {}",
+                                    pid,
+                                    exitCode(process));
+                        }
+                        stopPythonProcess(true);
+                        if (exited && idle && isRetryExhausted()) {
+                            // a process that dies again after every start would be restarted
+                            // without end. An exit during a request is restarted as a crash
+                            // during a request is, which the threshold does not stop
+                            modelUnrecoverable = true;
+                            logger.error("Python process exited, no retry left");
+                            return false;
+                        }
+                        logger.info("Restart python process ...");
+                        int stopped = restartCount.get();
+                        restartFuture =
+                                CompletableFuture.runAsync(
+                                        () -> restartPythonProcess(stopped), RESTARTS);
+                        if (!restartsOnExit()) {
+                            // the monitor flags a new process that dies before its restart is
+                            // done, for the next request to restart it. Where onProcessExit
+                            // restarts the process, the flag would count and restart the same
+                            // death a second time, and a death before the model is loaded fails
+                            // the start, which is retried
+                            CompletableFuture.runAsync(this::monitorRestart, RESTARTS);
+                        }
+                        return true;
+                    } finally {
+                        lifecycleLock.unlock();
+                    }
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return false;
+    }
+
+    /**
+     * Starts the python process until it starts, the failures exceed the model's {@code
+     * retry_threshold}, or the process is stopped or restarted elsewhere.
+     *
+     * <p>Every failed start counts as a failure, so a process that cannot start marks the model as
+     * failed once the retries are exhausted. The process is then unrecoverable and its worker
+     * terminates on the next request, as it does when a start fails with an {@link Error} or the
+     * wait between two starts is interrupted.
+     *
+     * @param id the {@code restartCount} after the failed process was stopped
+     */
+    private void restartPythonProcess(int id) {
+        int expected = id;
+        while (true) {
+            lifecycleLock.lock();
+            try {
+                if (expected != restartCount.get()) {
+                    return;
+                }
+                retryingStart = true;
+                processExitedAbruptly.set(0);
+                startPythonProcess();
+                return;
+            } catch (EngineException e) {
+                expected = restartCount.get();
+                if (isRetryExhausted()) {
+                    modelUnrecoverable = true;
+                    logger.error("Failed to restart python process, no retry left", e);
+                    return;
+                }
+                logger.warn("Failed to restart python process, retrying ...", e);
+            } catch (Throwable t) {
+                // anything but an EngineException, such as an Error, would end the retries silently
+                modelUnrecoverable = true;
+                logger.error("Failed to restart python process", t);
+                return;
+            } finally {
+                retryingStart = false;
+                lifecycleLock.unlock();
+            }
+            // wait without the lock, so that cleanUp() can stop the retries
+            try {
+                Thread.sleep(RETRY_DELAY_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                // the retries end here, so the worker terminates on its next request
+                modelUnrecoverable = true;
+                logger.error("Restart of python process interrupted", e);
+                return;
+            }
+        }
+    }
+
+    private boolean isRetryExhausted() {
+        // the same threshold ModelInfo uses to mark the model as failed
+        int def = Integer.parseInt(Utils.getenv("SERVING_RETRY_THRESHOLD", "0"));
+        int threshold = model.intProperty("retry_threshold", def);
+        return model.intProperty("failed", 0) > threshold;
+    }
+
+    /**
+     * Restarts the python process if it exited, or its output ended, without the model server
+     * stopping it.
+     *
+     * <p>Both are watched because either can come without the other: a process that dies while
+     * processes it started still hold its output is seen by its exit only. Whichever comes second
+     * finds the process already restarted and does nothing.
+     *
+     * <p>{@link #predictStandard} counts and restarts a process that crashes during a request,
+     * although outside rolling-batch mode the model server's worker that ran the request then
+     * terminates, which stops the new process. This covers a crash while the worker is idle, which
+     * would otherwise leave the worker failing every request while {@code /ping} reports healthy.
+     * Async mode restarts through the connection's error callback, and MPI mode through {@link
+     * #hasProcessExitedAbruptly()}, so both are left to those paths.
+     *
+     * <p>Once the failures exceed the model's {@code retry_threshold}, a process that exits while
+     * no request runs is left stopped and unrecoverable, as one whose starts keep failing is, so
+     * its worker terminates on the next request. An exit while a request runs is restarted, as a
+     * crash during a request is.
+     *
+     * @param id the {@code restartCount} the process was started with
+     */
+    void onProcessExit(int id) {
+        if (restartsOnExit()) {
+            restartFailedProcess(id, true);
+        }
+    }
+
+    /**
+     * Returns whether {@link #onProcessExit} restarts the process, which it does outside of MPI and
+     * async mode.
+     */
+    private boolean restartsOnExit() {
+        return !pyEnv.isMpiMode() && !pyEnv.isAsyncMode();
+    }
+
+    static String exitCode(Process process) {
+        try {
+            // the output of a process ends just before its exit is reaped
+            if (process != null && process.waitFor(1, TimeUnit.SECONDS)) {
+                return String.valueOf(process.exitValue());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return "unknown";
     }
 
     private void monitorRestart() {
@@ -266,7 +469,17 @@ class PyProcess {
         }
     }
 
-    synchronized void startPythonProcess() {
+    void startPythonProcess() {
+        lifecycleLock.lock();
+        try {
+            doStartPythonProcess();
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private void doStartPythonProcess() {
+        boolean loaded = false;
         try {
             modelLoaded = false;
             int id = restartCount.get();
@@ -286,6 +499,9 @@ class PyProcess {
             latch = new CountDownLatch(connections.size());
             err.start();
             out.start();
+            // not on the thread that completes onExit, usually a common pool thread: the callback
+            // waits for the lock for as long as a start of this process holds it
+            process.onExit().thenRunAsync(() -> onProcessExit(id), RESTARTS);
             if (!latch.await(2, TimeUnit.MINUTES)) {
                 throw new EngineException("Python process startup time out.");
             }
@@ -304,7 +520,9 @@ class PyProcess {
             Input init = new Input();
             init.setProperties(pyEnv.getInitParameters());
             predict(init, pyEnv.getModelLoadingTimeout(), true);
+            readyId = id; // before modelLoaded, so a request that sees it ready reads this id
             modelLoaded = true;
+            loaded = true;
         } catch (EngineException e) {
             started = false;
             throw e;
@@ -318,7 +536,10 @@ class PyProcess {
             started = false;
             throw new EngineException("Failed to loaded model.", e);
         } finally {
-            if (!started) {
+            // where onProcessExit restarts the process, a process that ends after its model
+            // loaded is left to it, as one that ends later is: stopping it here would count the
+            // failure with nothing to restart the process
+            if (!loaded || (!started && !restartsOnExit())) {
                 stopPythonProcess(true);
             }
         }
@@ -354,12 +575,30 @@ class PyProcess {
         }
     }
 
-    synchronized void stopPythonProcess(boolean error) {
-        restartCount.getAndIncrement();
+    void stopPythonProcess(boolean error) {
+        lifecycleLock.lock();
+        try {
+            doStopPythonProcess(error);
+        } finally {
+            lifecycleLock.unlock();
+        }
+    }
+
+    private void doStopPythonProcess(boolean error) {
+        // count the failure first: restartFailedProcess returns without the lock once restartCount
+        // has changed, and its caller then sees the failure counted
+        int failures = 0;
+        if (error) {
+            synchronized (FAILURE_COUNT_LOCK) {
+                failures = model.intProperty("failed", 0);
+                model.setProperty("failed", String.valueOf(failures + 1));
+            }
+        }
+        synchronized (startedLock) {
+            restartCount.getAndIncrement();
+        }
         logger.info("Stop process: {}:{}, failure={}", workerId, pid, error);
         if (error) {
-            int failures = model.intProperty("failed", 0);
-            model.setProperty("failed", String.valueOf(failures + 1));
             logger.info("Failure count: {}", failures);
         }
 
@@ -391,13 +630,18 @@ class PyProcess {
     }
 
     void setStarted(boolean started, int id) {
-        if (restartCount.get() == id) {
-            this.started = started;
-            if (started) {
-                latch.countDown();
-            } else {
-                while (latch.getCount() > 0) {
+        // under the lock that a stop moves restartCount with: a reader of a process that is being
+        // replaced, which checked the id just before the stop, would otherwise change the flag or
+        // release the latch of the start that comes next
+        synchronized (startedLock) {
+            if (restartCount.get() == id) {
+                this.started = started;
+                if (started) {
                     latch.countDown();
+                } else {
+                    while (latch.getCount() > 0) {
+                        latch.countDown();
+                    }
                 }
             }
         }
@@ -434,6 +678,19 @@ class PyProcess {
 
     void resetProcessExitedAbruptlyFlag() {
         processExitedAbruptly.set(0);
+    }
+
+    int getRestartCount() {
+        return restartCount.get();
+    }
+
+    ProcessHandle getProcessHandle() {
+        lifecycleLock.lock();
+        try {
+            return process == null ? null : process.toHandle();
+        } finally {
+            lifecycleLock.unlock();
+        }
     }
 
     private static String[] getHosts(int clusterSize) {
@@ -502,6 +759,7 @@ class PyProcess {
                     lifeCycle.processExitedAbruptly.set(1);
                     logger.warn("MPI worker may have gone down unexpectedly");
                 }
+                lifeCycle.onProcessExit(processId);
                 try {
                     is.close();
                 } catch (IOException e) {

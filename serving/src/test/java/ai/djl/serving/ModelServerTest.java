@@ -1166,20 +1166,33 @@ public class ModelServerTest {
         String lost = labels.get(1);
         String survivor = labels.get(0);
 
-        // a worker that is gone is left out, the others are still there
-        killWorker(sockets.get(lost));
+        // a worker that is gone is left out, the others are still there. A worker whose process
+        // dies is restarted, so a dead socket stands in for it
+        Path lostLive = deadSocket(sockets.get(lost));
         awaitScrape("/metrics", HttpResponseStatus.OK, "worker=\"" + lost + "\"", false);
         assertTrue(result.contains("worker=\"" + survivor + "\""), result);
         assertFamiliesOnce(result);
 
         // all workers gone: the scrape fails, like it does when the engine is down
-        killWorker(sockets.get(survivor));
+        Path survivorLive = deadSocket(sockets.get(survivor));
         for (String path : new String[] {"/metrics", "/server/metrics"}) {
             awaitScrape(path, HttpResponseStatus.SERVICE_UNAVAILABLE, "", true);
             ErrorResponse resp = JsonUtils.GSON.fromJson(result, ErrorResponse.class);
             assertEquals(resp.getCode(), HttpResponseStatus.SERVICE_UNAVAILABLE.code());
             assertEquals(resp.getType(), "ServiceUnavailableException");
         }
+        restoreSocket(sockets.get(lost), lostLive);
+        restoreSocket(sockets.get(survivor), survivorLive);
+        awaitScrape("/metrics", HttpResponseStatus.OK, "worker=\"" + lost + "\"", true);
+
+        // a worker whose python process dies is restarted and serves its metrics again, under
+        // the same label
+        long pid = workerPid(sockets.get(lost));
+        killWorker(sockets.get(lost));
+        awaitNewWorker(sockets.get(lost), pid);
+        awaitScrape("/metrics", HttpResponseStatus.OK, "worker=\"" + lost + "\"", true);
+        assertTrue(result.contains("worker=\"" + survivor + "\""), result);
+        assertEquals(engineMetricsSockets(), sockets);
 
         // a model that is unregistered has no workers to ask
         Channel channel = connect(Connector.ConnectorType.MANAGEMENT);
@@ -1315,6 +1328,58 @@ public class ModelServerTest {
                         .collect(Collectors.toList());
         assertEquals(workers.size(), 1, "python worker " + pid + ": " + descendants());
         workers.get(0).destroyForcibly();
+    }
+
+    /**
+     * Moves the engine metrics socket of a worker aside and leaves a socket that nothing listens on
+     * in its place, as a worker whose process died does, and returns where the live socket went.
+     */
+    private static Path deadSocket(String metricsSocket) throws IOException, InterruptedException {
+        Path socket = Paths.get(metricsSocket);
+        Path live = Paths.get(metricsSocket + ".live");
+        Files.move(socket, live);
+        // a socket that python binds and closes keeps its file, and a connection to that file is
+        // refused; Java has no Unix domain sockets before 16, and netty deletes the file on close
+        Process bind =
+                new ProcessBuilder(
+                                "python3",
+                                "-c",
+                                "import socket, sys;"
+                                        + " socket.socket(socket.AF_UNIX).bind(sys.argv[1])",
+                                metricsSocket)
+                        .redirectErrorStream(true)
+                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                        .start();
+        assertTrue(bind.waitFor(60, TimeUnit.SECONDS), "python3 did not bind " + socket);
+        assertEquals(bind.exitValue(), 0, "python3 could not bind " + socket);
+        assertTrue(Files.exists(socket), socket.toString());
+        return live;
+    }
+
+    private static void restoreSocket(String metricsSocket, Path live) throws IOException {
+        Path socket = Paths.get(metricsSocket);
+        Files.delete(socket);
+        Files.move(live, socket);
+    }
+
+    private static long workerPid(String metricsSocket) throws IOException {
+        // the python process writes its pid next to its request socket
+        String socket = metricsSocket.substring(0, metricsSocket.length() - ".metrics".length());
+        return Long.parseLong(Files.readString(Paths.get(socket + ".pid")).trim());
+    }
+
+    private static void awaitNewWorker(String metricsSocket, long pid) throws InterruptedException {
+        for (int i = 0; i < 600; ++i) {
+            try {
+                if (workerPid(metricsSocket) != pid) {
+                    return;
+                }
+            } catch (IOException | NumberFormatException ignore) {
+                // the new process has not written its pid yet
+            }
+            Thread.sleep(100);
+        }
+        fail("No new python worker for " + metricsSocket + ": " + descendants());
     }
 
     private static String descendants() {
