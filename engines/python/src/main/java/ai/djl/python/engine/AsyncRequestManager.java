@@ -58,6 +58,9 @@ class AsyncRequestManager {
     }
 
     Output addInput(Input input) {
+        // as in PyProcess.predictStandard, the process that a failed send restarts is the one that
+        // last became ready
+        int id = process.getReadyId();
         String requestTrackingId = UUID.randomUUID().toString();
         input.addProperty(REQUEST_TRACKING_ID, requestTrackingId);
         String seed = String.valueOf(RandomUtils.nextInt());
@@ -75,9 +78,10 @@ class AsyncRequestManager {
             if (process.isConnected()) {
                 throw e;
             }
-            // the connection closed after this request found the process ready. Its close
-            // restarts the process and counts the failure, which the end of the worker would
-            // prevent: the worker's cleanup stops the process first
+            // the connection closed after this request found the process ready. The request
+            // restarts the process, as a failed request does in predictStandard, and the worker
+            // keeps running: its end would stop the process without counting the failure
+            process.restartFailedProcess(id);
             return PyPredictor.backendStopped();
         }
         return request.output;

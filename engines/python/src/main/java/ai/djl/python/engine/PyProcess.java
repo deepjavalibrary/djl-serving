@@ -189,9 +189,10 @@ class PyProcess {
      * connections are open belongs to a process already replaced, and is left alone too.
      *
      * <p>The process is no longer ready from the close on, so the requests that arrive before the
-     * restart stops it are refused as by a stopped process. {@link AsyncRequestManager#addInput}
-     * refuses a request whose send met the closed connection the same way: ending its worker would
-     * stop the process before this restart counts the failure.
+     * restart stops it are refused as by a stopped process. A request whose send meets the closed
+     * connection is refused the same way by {@link AsyncRequestManager#addInput}, which restarts
+     * the process as {@link #predictStandard} does after a failed request. Whichever of the two
+     * comes second finds the process stopped and does nothing.
      */
     void restartPythonWorkerAsyncMode() {
         // readyId is set after the connections open, so these are the connections of process id
@@ -211,6 +212,15 @@ class PyProcess {
      */
     boolean isConnected() {
         return connections.stream().allMatch(Connection::isConnected);
+    }
+
+    /**
+     * Returns the {@code restartCount} of the process that last became ready.
+     *
+     * @return the id of the process that last became ready
+     */
+    int getReadyId() {
+        return readyId;
     }
 
     Output predict(Input inputs, int timeout, boolean initialLoad) throws TranslateException {
