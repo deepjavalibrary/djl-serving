@@ -69,6 +69,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
@@ -1871,6 +1872,110 @@ public class PyEngineTest {
                 connectionsField.set(process, connections);
             }
             Assert.assertTrue(manager.isIdle());
+            Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
+            Assert.assertNull(model.getProperty("failed"));
+        }
+    }
+
+    @Test
+    public void testExitRestartDuringAFailedSendInAsyncModeSeesTheRequest() throws Exception {
+        try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "0");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            ProcessHandle first = process.getProcessHandle();
+            int id = process.getRestartCount();
+            Field connectionsField = PyProcess.class.getDeclaredField("connections");
+            connectionsField.setAccessible(true);
+            Object connections = connectionsField.get(process);
+            Field pyEnvField = PyProcess.class.getDeclaredField("pyEnv");
+            pyEnvField.setAccessible(true);
+            AtomicBoolean once = new AtomicBoolean();
+            // the exit of the process is restarted from another thread after the request's send
+            // failed and before the request restarts the process. The request still runs, so the
+            // exit is restarted as one during a request is, past the threshold too
+            Connection closed =
+                    new Connection(
+                            (PyEnv) pyEnvField.get(process), 900, -1, "127.0.0.1", null, null) {
+
+                        @Override
+                        boolean isConnected() {
+                            if (once.compareAndSet(false, true)) {
+                                try {
+                                    connectionsField.set(process, connections);
+                                    CompletableFuture.runAsync(() -> process.onProcessExit(id))
+                                            .get(30, TimeUnit.SECONDS);
+                                } catch (IllegalAccessException
+                                        | ExecutionException
+                                        | TimeoutException e) {
+                                    throw new AssertionError(e);
+                                } catch (InterruptedException e) {
+                                    Thread.currentThread().interrupt();
+                                    throw new AssertionError(e);
+                                }
+                            }
+                            return false;
+                        }
+
+                        @Override
+                        CompletableFuture<Output> send(Input input) {
+                            throw new IllegalStateException("Failed to send data to python.");
+                        }
+                    };
+            connectionsField.set(process, Collections.singletonList(closed));
+            Assert.assertEquals(predictor.predict(asyncEchoInput(0)).getCode(), 503);
+            waitFor("the restart", () -> replacedAndReady(process, first));
+            Assert.assertFalse(process.isModelUnrecoverable());
+            Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        }
+    }
+
+    @Test
+    public void testFailedSendAfterAReplacementInAsyncModeLeavesNoRequestInFlight()
+            throws Exception {
+        try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            ProcessHandle first = process.getProcessHandle();
+            Field readyIdField = PyProcess.class.getDeclaredField("readyId");
+            readyIdField.setAccessible(true);
+            int id = readyIdField.getInt(process);
+            Field connectionsField = PyProcess.class.getDeclaredField("connections");
+            connectionsField.setAccessible(true);
+            Object connections = connectionsField.get(process);
+            Field pyEnvField = PyProcess.class.getDeclaredField("pyEnv");
+            pyEnvField.setAccessible(true);
+            Field managerField = PyProcess.class.getDeclaredField("asyncRequestManager");
+            managerField.setAccessible(true);
+            AsyncRequestManager manager = (AsyncRequestManager) managerField.get(process);
+            // the request read the id of a process that a restart has stopped since, before the
+            // request was added, so no stop ends the request and its own restart does nothing
+            Connection closed =
+                    new Connection(
+                            (PyEnv) pyEnvField.get(process), 900, -1, "127.0.0.1", null, null) {
+
+                        @Override
+                        boolean isConnected() {
+                            return false;
+                        }
+
+                        @Override
+                        CompletableFuture<Output> send(Input input) {
+                            throw new IllegalStateException("Failed to send data to python.");
+                        }
+                    };
+            connectionsField.set(process, Collections.singletonList(closed));
+            readyIdField.setInt(process, id - 1);
+            try {
+                Assert.assertEquals(predictor.predict(asyncEchoInput(0)).getCode(), 503);
+            } finally {
+                readyIdField.setInt(process, id);
+                connectionsField.set(process, connections);
+            }
+            // a request left in flight would make every later exit look busy to the threshold
+            Assert.assertTrue(manager.isIdle());
+            Assert.assertEquals(process.getProcessHandle().pid(), first.pid());
             Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
             Assert.assertNull(model.getProperty("failed"));
         }
