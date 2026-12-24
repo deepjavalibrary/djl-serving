@@ -10,6 +10,7 @@
 # or in the "LICENSE.txt" file accompanying this file. This file is distributed on an "AS IS"
 # BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, express or implied. See the License for
 # the specific language governing permissions and limitations under the License.
+import asyncio
 import logging
 import os
 import types
@@ -59,6 +60,9 @@ logger = logging.getLogger(__name__)
 
 SESSION_REQUESTS = {"NEW_SESSION": create_session, "CLOSE": close_session}
 
+# How often the engine is checked while no request runs
+ENGINE_HEALTH_CHECK_INTERVAL_SECONDS = 5
+
 
 class VLLMHandler(AdapterFormatterMixin):
 
@@ -77,6 +81,8 @@ class VLLMHandler(AdapterFormatterMixin):
         self.initialized = False
         self.lora_id_counter = AtomicCounter(0)
         self.lora_requests = {}
+        # the event loop holds its tasks weakly
+        self.engine_watch = None
 
     async def initialize(self, properties: dict):
         self.hf_configs = HuggingFaceProperties(**properties)
@@ -181,6 +187,8 @@ class VLLMHandler(AdapterFormatterMixin):
         if properties.get("enable_stateful_sessions", "true") == "true":
             self.session_manager: SessionManager = SessionManager(properties)
         self.initialized = True
+        self.engine_watch = asyncio.get_running_loop().create_task(
+            self.watch_engine())
 
     def _get_custom_formatter(self,
                               adapter_name: Optional[str] = None) -> bool:
@@ -284,6 +292,14 @@ class VLLMHandler(AdapterFormatterMixin):
         except Exception as e:
             logger.fatal("vLLM engine is dead, terminating process")
             kill_process_tree(os.getpid())
+
+    async def watch_engine(self):
+        # a request checks the engine first, but an engine that dies while no
+        # request runs would leave the process up and reported healthy. Ending
+        # the process makes the model server restart it
+        while True:
+            await asyncio.sleep(ENGINE_HEALTH_CHECK_INTERVAL_SECONDS)
+            await self.check_health()
 
     async def inference(
             self,

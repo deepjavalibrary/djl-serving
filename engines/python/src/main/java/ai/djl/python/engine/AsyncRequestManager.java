@@ -86,6 +86,15 @@ class AsyncRequestManager {
         sendInferenceResponse(output);
     }
 
+    /**
+     * Returns whether no request is waiting for its response.
+     *
+     * @return true if no request is in flight
+     */
+    boolean isIdle() {
+        return activeRequests.isEmpty();
+    }
+
     void terminateInFlightRequests() {
         Output output = new Output(500, "Inference Engine Failure");
         BytesSupplier error = BytesSupplier.wrap(JsonUtils.GSON.toJson(output));
