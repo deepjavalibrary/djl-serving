@@ -74,7 +74,8 @@ class Connection {
     private int port;
     private SocketAddress socketAddress;
     private String metricsSocketPath;
-    private Channel channel;
+    // read by isConnected on the event loop of a channel that closed
+    private volatile Channel channel; // NOPMD
     private RequestHandler requestHandler;
 
     Connection(
@@ -472,6 +473,16 @@ class Connection {
             throw new EngineException("Connection to worker process is failed.");
         }
         channel = future.awaitUninterruptibly().channel();
+    }
+
+    /**
+     * Returns whether the channel opened by the last {@link #connect()} is open.
+     *
+     * @return true if the connection is open
+     */
+    boolean isConnected() {
+        Channel c = channel;
+        return c != null && c.isActive();
     }
 
     void disconnect() {
