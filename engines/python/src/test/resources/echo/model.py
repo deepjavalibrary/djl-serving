@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures.process import BrokenProcessPool
 
 from djl_python import Input
 from djl_python import Output
@@ -40,6 +41,11 @@ def handle(inputs: Input):
     """
     Default handler function
     """
+    barrier = inputs.get_property("restart_barrier")
+    if barrier and inputs.is_empty():
+        # initialization waits while the test holds the barrier file
+        while os.path.exists(barrier):
+            time.sleep(0.05)
     fail_init = inputs.get_property("fail_init")
     if fail_init and inputs.is_empty() and os.path.exists(fail_init):
         # initialization crashes while the test holds this file, and only
@@ -91,6 +97,12 @@ def handle(inputs: Input):
         raise ValueError(ex)
     elif inputs.contains_key("typeerror"):
         return "invalid_type"
+    elif inputs.contains_key("keyerror"):
+        raise KeyError(inputs.get_as_string("keyerror"))
+    elif inputs.contains_key("typeerror_raise"):
+        raise TypeError(inputs.get_as_string("typeerror_raise"))
+    elif inputs.contains_key("broken_pool"):
+        raise BrokenProcessPool(inputs.get_as_string("broken_pool"))
     elif inputs.contains_key("exit"):
         sys.exit()
     elif inputs.contains_key("OOM"):
