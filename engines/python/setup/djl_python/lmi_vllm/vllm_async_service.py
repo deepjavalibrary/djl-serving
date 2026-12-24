@@ -66,7 +66,7 @@ logger = logging.getLogger(__name__)
 
 SESSION_REQUESTS = {"NEW_SESSION": create_session, "CLOSE": close_session}
 
-# How often the engine is checked while no request runs
+# How often the engine is checked, besides the check before each request
 ENGINE_HEALTH_CHECK_INTERVAL_SECONDS = 5
 
 # The request fields that vLLM refuses unless option.trust_request_mm_kwargs is set

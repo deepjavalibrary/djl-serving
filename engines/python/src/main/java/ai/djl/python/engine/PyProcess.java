@@ -192,6 +192,9 @@ class PyProcess {
      * stop moves {@code restartCount} past the process whose connection it closes, so unloading a
      * model neither counts a failure nor starts a new process. The close of a connection while the
      * connections are open belongs to a process already replaced, and is left alone too.
+     *
+     * <p>The process is no longer ready from the close on, so the requests that arrive before the
+     * restart stops it are refused as by a stopped process.
      */
     void restartPythonWorkerAsyncMode() {
         // readyId is set after the connections open, so these are the connections of process id
@@ -200,6 +203,9 @@ class PyProcess {
         if (connections.stream().allMatch(Connection::isConnected)) {
             return;
         }
+        // a request sent to the closed connection would fail, and its EngineException would end
+        // the worker, whose cleanup stops the process before this restart counts the failure
+        setStarted(false, id);
         RESTARTS.execute(() -> restartFailedProcess(id, true));
     }
 

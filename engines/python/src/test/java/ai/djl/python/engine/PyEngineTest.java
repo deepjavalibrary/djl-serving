@@ -1659,8 +1659,9 @@ public class PyEngineTest {
                 // death, which is counted and restarted once
                 waitFor(
                         "the restart",
-                        () -> "1".equals(model.getProperty("failed")) && process.isReady());
-                Assert.assertNotEquals(process.getProcessHandle().pid(), exited.pid());
+                        () ->
+                                "1".equals(model.getProperty("failed"))
+                                        && replacedAndReady(process, exited));
                 Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
                 Thread.sleep(2000);
                 Assert.assertEquals(model.getProperty("failed"), "1");
@@ -1712,9 +1713,10 @@ public class PyEngineTest {
             // restarted as a crash during a request is. The request is ended
             waitFor(
                     "the restart",
-                    () -> "1".equals(model.getProperty("failed")) && process.isReady());
+                    () ->
+                            "1".equals(model.getProperty("failed"))
+                                    && replacedAndReady(process, first));
             Assert.assertFalse(process.isModelUnrecoverable());
-            Assert.assertNotEquals(process.getProcessHandle().pid(), first.pid());
             Assert.assertEquals(running.getCode(), 500);
             Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
             Assert.assertEquals(model.getProperty("failed"), "1");
@@ -1735,11 +1737,16 @@ public class PyEngineTest {
             // which the other connections it serves would wait for
             Thread waiting = waitForThreadIn("exitCode");
             Assert.assertFalse(channel.eventLoop().inEventLoop(waiting));
+            // meanwhile a request is refused as by a stopped process: sent to the closed
+            // connection, it would fail and end the worker
+            Assert.assertFalse(process.isReady());
+            Assert.assertEquals(predictor.predict(asyncEchoInput(0)).getCode(), 503);
             waitFor(
                     "the restart",
-                    () -> "1".equals(model.getProperty("failed")) && process.isReady());
+                    () ->
+                            "1".equals(model.getProperty("failed"))
+                                    && replacedAndReady(process, first));
             first.onExit().get(10, TimeUnit.SECONDS);
-            Assert.assertNotEquals(process.getProcessHandle().pid(), first.pid());
             Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
             Assert.assertEquals(model.getProperty("failed"), "1");
         }
@@ -1759,6 +1766,40 @@ public class PyEngineTest {
             Assert.assertNull(model.getProperty("failed"));
             Assert.assertEquals(process.getProcessHandle(), handle);
             Assert.assertTrue(process.isReady());
+        }
+    }
+
+    @Test
+    public void testCloseOfOneOfSeveralConnectionsInAsyncModeRestartsTheProcess() throws Exception {
+        try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            ProcessHandle first = process.getProcessHandle();
+            Field connectionsField = PyProcess.class.getDeclaredField("connections");
+            connectionsField.setAccessible(true);
+            Object connections = connectionsField.get(process);
+            Field pyEnvField = PyProcess.class.getDeclaredField("pyEnv");
+            pyEnvField.setAccessible(true);
+            // as in MPI mode, where the process has a connection to each of its ranks: one is
+            // open, and the other closed (this one never connected)
+            Connection open = (Connection) ((List<?>) connections).get(0);
+            Connection closed =
+                    new Connection(
+                            (PyEnv) pyEnvField.get(process), 900, -1, "127.0.0.1", null, null);
+            connectionsField.set(process, Arrays.asList(open, closed));
+            try {
+                process.restartPythonWorkerAsyncMode();
+            } finally {
+                connectionsField.set(process, connections);
+            }
+            waitFor(
+                    "the restart",
+                    () ->
+                            "1".equals(model.getProperty("failed"))
+                                    && replacedAndReady(process, first));
+            Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
+            Assert.assertEquals(model.getProperty("failed"), "1");
         }
     }
 
@@ -1826,6 +1867,7 @@ public class PyEngineTest {
             ReentrantLock lock = (ReentrantLock) lockField.get(process);
             // the process still runs, so its exit code is waited for a second, during which a
             // start or a stop, such as the unload of the model, must not wait for the lock
+            ProcessHandle first = process.getProcessHandle();
             int id = process.getRestartCount();
             CompletableFuture<Void> exit =
                     CompletableFuture.runAsync(() -> process.onProcessExit(id));
@@ -1834,7 +1876,9 @@ public class PyEngineTest {
             exit.get(30, TimeUnit.SECONDS);
             waitFor(
                     "the restart",
-                    () -> "1".equals(model.getProperty("failed")) && process.isReady());
+                    () ->
+                            "1".equals(model.getProperty("failed"))
+                                    && replacedAndReady(process, first));
         }
     }
 
@@ -1885,6 +1929,12 @@ public class PyEngineTest {
         Field channelField = Connection.class.getDeclaredField("channel");
         channelField.setAccessible(true);
         return (Channel) channelField.get(connection);
+    }
+
+    /** Returns whether the process of {@code process} is no longer {@code old}, and is ready. */
+    private static boolean replacedAndReady(PyProcess process, ProcessHandle old) {
+        ProcessHandle current = process.getProcessHandle();
+        return current != null && current.pid() != old.pid() && process.isReady();
     }
 
     private static Path failInitFile() throws IOException {
