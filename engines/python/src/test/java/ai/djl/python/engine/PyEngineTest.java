@@ -1804,6 +1804,126 @@ public class PyEngineTest {
     }
 
     @Test
+    public void testSendToAClosedConnectionInAsyncModeIsRefused() throws Exception {
+        try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Field connectionsField = PyProcess.class.getDeclaredField("connections");
+            connectionsField.setAccessible(true);
+            Object connections = connectionsField.get(process);
+            Field pyEnvField = PyProcess.class.getDeclaredField("pyEnv");
+            pyEnvField.setAccessible(true);
+            Field managerField = PyProcess.class.getDeclaredField("asyncRequestManager");
+            managerField.setAccessible(true);
+            AsyncRequestManager manager = (AsyncRequestManager) managerField.get(process);
+            // a request that found the process ready meets a closed connection (this one never
+            // connected) before the close callback runs. It is refused, and its worker lives on
+            Connection closed =
+                    new Connection(
+                            (PyEnv) pyEnvField.get(process), 900, -1, "127.0.0.1", null, null);
+            connectionsField.set(process, Collections.singletonList(closed));
+            Output refused;
+            try {
+                refused = predictor.predict(asyncEchoInput(0));
+            } finally {
+                connectionsField.set(process, connections);
+            }
+            Assert.assertEquals(refused.getCode(), 503);
+            JsonElement json =
+                    JsonUtils.GSON.fromJson(refused.getData().getAsString(), JsonElement.class);
+            Assert.assertEquals(json.getAsJsonObject().get("code").getAsInt(), 503);
+            Assert.assertTrue(manager.isIdle());
+            Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
+            Assert.assertNull(model.getProperty("failed"));
+        }
+    }
+
+    @Test
+    public void testSendFailureOnAnOpenConnectionInAsyncModeThrows() throws Exception {
+        try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            Field connectionsField = PyProcess.class.getDeclaredField("connections");
+            connectionsField.setAccessible(true);
+            Object connections = connectionsField.get(process);
+            Field pyEnvField = PyProcess.class.getDeclaredField("pyEnv");
+            pyEnvField.setAccessible(true);
+            Field managerField = PyProcess.class.getDeclaredField("asyncRequestManager");
+            managerField.setAccessible(true);
+            AsyncRequestManager manager = (AsyncRequestManager) managerField.get(process);
+            // a send that fails while the connection stays open does not mean the process
+            // stopped: the request fails, as before
+            Connection open =
+                    new Connection(
+                            (PyEnv) pyEnvField.get(process), 900, -1, "127.0.0.1", null, null) {
+
+                        @Override
+                        boolean isConnected() {
+                            return true;
+                        }
+
+                        @Override
+                        CompletableFuture<Output> send(Input input) {
+                            throw new IllegalStateException("Failed to send data to python.");
+                        }
+                    };
+            connectionsField.set(process, Collections.singletonList(open));
+            try {
+                Assert.assertThrows(
+                        EngineException.class, () -> predictor.predict(asyncEchoInput(0)));
+            } finally {
+                connectionsField.set(process, connections);
+            }
+            Assert.assertTrue(manager.isIdle());
+            Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
+            Assert.assertNull(model.getProperty("failed"));
+        }
+    }
+
+    @Test
+    public void testConnectionCloseInAsyncModeUnderLoadIsCounted() throws Exception {
+        try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel()) {
+            model.setProperty("retry_threshold", "10");
+            Predictor<Input, Output> predictor = model.newPredictor();
+            try {
+                PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+                ProcessHandle first = process.getProcessHandle();
+                // as the model server's worker: an exception ends it, and its cleanup stops the
+                // process, uncounted
+                AtomicBoolean sending = new AtomicBoolean(true);
+                CompletableFuture<Throwable> worker =
+                        CompletableFuture.supplyAsync(
+                                () -> {
+                                    try {
+                                        while (sending.get()) {
+                                            predictor.predict(asyncEchoInput(0));
+                                        }
+                                        return null;
+                                    } catch (Throwable t) {
+                                        predictor.close();
+                                        return t;
+                                    }
+                                });
+                Thread.sleep(500);
+                // the process keeps running, but can no longer be reached, while requests are
+                // being sent
+                channelOf(process).close().sync();
+                waitFor(
+                        "the restart",
+                        () ->
+                                "1".equals(model.getProperty("failed"))
+                                        && replacedAndReady(process, first));
+                sending.set(false);
+                Assert.assertNull(worker.get(30, TimeUnit.SECONDS));
+                Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
+                Assert.assertEquals(model.getProperty("failed"), "1");
+            } finally {
+                predictor.close();
+            }
+        }
+    }
+
+    @Test
     public void testDeathDuringTheLoadInAsyncModeFailsTheLoad() throws Exception {
         Path dieInInit = dieInInitFile();
         Files.createFile(dieInInit);

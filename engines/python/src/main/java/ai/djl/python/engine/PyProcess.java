@@ -194,19 +194,28 @@ class PyProcess {
      * connections are open belongs to a process already replaced, and is left alone too.
      *
      * <p>The process is no longer ready from the close on, so the requests that arrive before the
-     * restart stops it are refused as by a stopped process.
+     * restart stops it are refused as by a stopped process. {@link AsyncRequestManager#addInput}
+     * refuses a request whose send met the closed connection the same way: ending its worker would
+     * stop the process before this restart counts the failure.
      */
     void restartPythonWorkerAsyncMode() {
         // readyId is set after the connections open, so these are the connections of process id
         // or of a later one
         int id = readyId;
-        if (connections.stream().allMatch(Connection::isConnected)) {
+        if (isConnected()) {
             return;
         }
-        // a request sent to the closed connection would fail, and its EngineException would end
-        // the worker, whose cleanup stops the process before this restart counts the failure
         setStarted(false, id);
         RESTARTS.execute(() -> restartFailedProcess(id, true));
+    }
+
+    /**
+     * Returns whether every connection to the python process is open.
+     *
+     * @return true if every connection is open
+     */
+    boolean isConnected() {
+        return connections.stream().allMatch(Connection::isConnected);
     }
 
     Output predict(Input inputs, int timeout, boolean initialLoad) throws TranslateException {
