@@ -13,6 +13,7 @@
 package ai.djl.python.engine;
 
 import ai.djl.Model;
+import ai.djl.engine.EngineException;
 import ai.djl.metric.Dimension;
 import ai.djl.metric.Metrics;
 import ai.djl.modality.Input;
@@ -67,7 +68,18 @@ class AsyncRequestManager {
                         + " {}",
                 request.getRequestId(),
                 requestTrackingId);
-        process.sendRequest(input);
+        try {
+            process.sendRequest(input);
+        } catch (EngineException e) {
+            activeRequests.remove(requestTrackingId);
+            if (process.isConnected()) {
+                throw e;
+            }
+            // the connection closed after this request found the process ready. Its close
+            // restarts the process and counts the failure, which the end of the worker would
+            // prevent: the worker's cleanup stops the process first
+            return PyPredictor.backendStopped();
+        }
         return request.output;
     }
 
