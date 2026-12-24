@@ -41,6 +41,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.reflect.TypeToken;
 
 import io.netty.channel.Channel;
+import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.kqueue.KQueue;
 
@@ -1804,37 +1805,48 @@ public class PyEngineTest {
     }
 
     @Test
-    public void testSendToAClosedConnectionInAsyncModeIsRefused() throws Exception {
+    public void testSendToAClosedConnectionInAsyncModeRestartsTheProcess() throws Exception {
         try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel();
                 Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "10");
             PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
-            Field connectionsField = PyProcess.class.getDeclaredField("connections");
-            connectionsField.setAccessible(true);
-            Object connections = connectionsField.get(process);
-            Field pyEnvField = PyProcess.class.getDeclaredField("pyEnv");
-            pyEnvField.setAccessible(true);
+            ProcessHandle first = process.getProcessHandle();
             Field managerField = PyProcess.class.getDeclaredField("asyncRequestManager");
             managerField.setAccessible(true);
             AsyncRequestManager manager = (AsyncRequestManager) managerField.get(process);
-            // a request that found the process ready meets a closed connection (this one never
-            // connected) before the close callback runs. It is refused, and its worker lives on
-            Connection closed =
-                    new Connection(
-                            (PyEnv) pyEnvField.get(process), 900, -1, "127.0.0.1", null, null);
-            connectionsField.set(process, Collections.singletonList(closed));
-            Output refused;
-            try {
-                refused = predictor.predict(asyncEchoInput(0));
-            } finally {
-                connectionsField.set(process, connections);
-            }
+            // a request that found the process ready meets its connection closed, and no close
+            // callback runs, as for a close seen before the process became ready
+            closeUnseen(process);
+            Output refused = predictor.predict(asyncEchoInput(0));
             Assert.assertEquals(refused.getCode(), 503);
             JsonElement json =
                     JsonUtils.GSON.fromJson(refused.getData().getAsString(), JsonElement.class);
             Assert.assertEquals(json.getAsJsonObject().get("code").getAsInt(), 503);
             Assert.assertTrue(manager.isIdle());
+            // the request restarts the process, and its worker keeps serving
+            waitFor("the restart", () -> replacedAndReady(process, first));
             Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
-            Assert.assertNull(model.getProperty("failed"));
+            Assert.assertEquals(model.getProperty("failed"), "1");
+        }
+    }
+
+    @Test
+    public void testSendToAClosedConnectionInAsyncModeRestartsPastRetryThreshold()
+            throws Exception {
+        try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel();
+                Predictor<Input, Output> predictor = model.newPredictor()) {
+            model.setProperty("retry_threshold", "0");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            ProcessHandle first = process.getProcessHandle();
+            closeUnseen(process);
+            Assert.assertEquals(predictor.predict(asyncEchoInput(0)).getCode(), 503);
+            // the close callback comes second. It would leave an idle exit stopped past the
+            // threshold, but a request met this failure, which restarts as a failed request does
+            process.restartPythonWorkerAsyncMode();
+            waitFor("the restart", () -> replacedAndReady(process, first));
+            Assert.assertFalse(process.isModelUnrecoverable());
+            Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
+            Assert.assertEquals(model.getProperty("failed"), "1");
         }
     }
 
@@ -2049,6 +2061,24 @@ public class PyEngineTest {
         Field channelField = Connection.class.getDeclaredField("channel");
         channelField.setAccessible(true);
         return (Channel) channelField.get(connection);
+    }
+
+    /**
+     * Swaps the channel of the first connection of {@code process} for a closed one, so that a send
+     * meets a closed connection while no close callback runs. The process and its own channel stay
+     * up until the process is stopped.
+     */
+    private static void closeUnseen(PyProcess process) throws Exception {
+        Field connectionsField = PyProcess.class.getDeclaredField("connections");
+        connectionsField.setAccessible(true);
+        Connection connection =
+                ((List<?>) connectionsField.get(process))
+                        .stream().map(Connection.class::cast).findFirst().orElseThrow();
+        EmbeddedChannel closed = new EmbeddedChannel();
+        closed.close().sync();
+        Field channelField = Connection.class.getDeclaredField("channel");
+        channelField.setAccessible(true);
+        channelField.set(connection, closed);
     }
 
     /** Returns whether the process of {@code process} is no longer {@code old}, and is ready. */
