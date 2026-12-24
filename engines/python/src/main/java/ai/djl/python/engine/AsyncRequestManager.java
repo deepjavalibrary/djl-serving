@@ -74,14 +74,18 @@ class AsyncRequestManager {
         try {
             process.sendRequest(input);
         } catch (EngineException e) {
-            activeRequests.remove(requestTrackingId);
             if (process.isConnected()) {
+                activeRequests.remove(requestTrackingId);
                 throw e;
             }
             // the connection closed after this request found the process ready. The request
             // restarts the process, as a failed request does in predictStandard, and the worker
             // keeps running: its end would stop the process without counting the failure
             process.restartFailedProcess(id);
+            // only after the restart, as predictStandard counts its request until then: an exit
+            // restart in between would find the process idle and, past the retry threshold, leave
+            // it stopped
+            activeRequests.remove(requestTrackingId);
             return PyPredictor.backendStopped();
         }
         return request.output;
