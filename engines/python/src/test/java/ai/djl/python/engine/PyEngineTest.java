@@ -461,7 +461,7 @@ public class PyEngineTest {
     }
 
     @Test
-    public void testRollingBatch() throws TranslateException, IOException, ModelException {
+    public void testRollingBatch() throws Exception {
         Criteria<Input, Output> criteria =
                 Criteria.builder()
                         .setTypes(Input.class, Output.class)
@@ -490,7 +490,102 @@ public class PyEngineTest {
             String ret = cbs.getAsString();
             System.out.println(ret);
             Assert.assertTrue(ret.startsWith(" token_request4_"));
+
+            // a crash ends the requests of the batch with an error, where their clients would
+            // otherwise wait for the chunk read timeout, makes room for a request that waits for
+            // it, and leaves the batch free for new requests once the process is back. Checked
+            // here, on the same model: the first rolling batch model closed in a JVM shuts down
+            // the thread pool of all of them
+            for (Output done : list) {
+                ((ChunkedBytesSupplier) done.getData()).getAsString();
+            }
+            model.setProperty("retry_threshold", "10");
+            PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
+            // a token every 0.1 s, so these still run when the process is killed. Three fill the
+            // batch (max_rolling_batch_size=3), and a fourth waits for room
+            List<Output> running = new ArrayList<>();
+            for (int i = 0; i < 3; ++i) {
+                running.add(predictor.predict(rollingBatchInput("long" + i, 1000)));
+            }
+            CompletableFuture<Output> waiting =
+                    CompletableFuture.supplyAsync(
+                            () -> {
+                                try {
+                                    return predictor.predict(rollingBatchInput("waiting", 1000));
+                                } catch (TranslateException e) {
+                                    throw new AssertionError(e);
+                                }
+                            });
+            waitForRoomInTheBatch();
+            ProcessHandle killed = process.getProcessHandle();
+            kill(killed);
+            for (Output out : running) {
+                JsonElement json =
+                        JsonUtils.GSON.fromJson(errorAfterTokens(out), JsonElement.class);
+                Assert.assertEquals(json.getAsJsonObject().get("code").getAsInt(), 500);
+                Assert.assertEquals(out.getCode(), 500);
+            }
+            Assert.assertNotNull(waiting.get(30, TimeUnit.SECONDS));
+
+            waitFor("the restart", () -> replacedAndReady(process, killed));
+            CompletableFuture<Output> after =
+                    CompletableFuture.supplyAsync(
+                            () -> {
+                                try {
+                                    return predictor.predict(rollingBatchInput("after", 5));
+                                } catch (TranslateException e) {
+                                    throw new AssertionError(e);
+                                }
+                            });
+            ChunkedBytesSupplier cbs2 =
+                    (ChunkedBytesSupplier) after.get(30, TimeUnit.SECONDS).getData();
+            String token = new String(cbs2.nextChunk(30, TimeUnit.SECONDS), StandardCharsets.UTF_8);
+            Assert.assertTrue(token.startsWith(" token_after_"), token);
         }
+    }
+
+    private static Input rollingBatchInput(String text, int maxLength) {
+        Input input = new Input();
+        input.add(
+                "{\"inputs\": \""
+                        + text
+                        + "\", \"parameters\": {\"max_length\": "
+                        + maxLength
+                        + "}}");
+        input.addProperty("Content-Type", "application/json");
+        return input;
+    }
+
+    /** Waits until a request waits in {@link RollingBatch#addInput} for room in the batch. */
+    private static void waitForRoomInTheBatch() throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        while (System.nanoTime() < deadline) {
+            for (Map.Entry<Thread, StackTraceElement[]> entry :
+                    Thread.getAllStackTraces().entrySet()) {
+                if (entry.getKey().getState() != Thread.State.TIMED_WAITING) {
+                    continue;
+                }
+                for (StackTraceElement frame : entry.getValue()) {
+                    if (RollingBatch.class.getName().equals(frame.getClassName())
+                            && "addInput".equals(frame.getMethodName())) {
+                        return;
+                    }
+                }
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("No request waits for room in the batch");
+    }
+
+    /** Reads the chunks of a rolling batch response up to the first that is not a token. */
+    private static String errorAfterTokens(Output output) throws InterruptedException {
+        // not hasNext(), which can return false just before the last chunk is queued
+        ChunkedBytesSupplier cbs = (ChunkedBytesSupplier) output.getData();
+        String chunk;
+        do {
+            chunk = new String(cbs.nextChunk(30, TimeUnit.SECONDS), StandardCharsets.UTF_8);
+        } while (chunk.startsWith(" token_"));
+        return chunk;
     }
 
     @Test
