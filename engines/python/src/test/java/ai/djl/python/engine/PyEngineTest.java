@@ -69,7 +69,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
@@ -1878,54 +1877,41 @@ public class PyEngineTest {
     }
 
     @Test
-    public void testExitRestartDuringAFailedSendInAsyncModeSeesTheRequest() throws Exception {
+    public void testExitRestartBeforeTheRestartOfAFailedSendInAsyncModeSeesTheRequest()
+            throws Exception {
         try (ZooModel<Input, Output> model = asyncEchoCriteria().loadModel();
                 Predictor<Input, Output> predictor = model.newPredictor()) {
             model.setProperty("retry_threshold", "0");
             PyProcess process = ((PyPredictor<Input, Output>) predictor).getProcess();
             ProcessHandle first = process.getProcessHandle();
             int id = process.getRestartCount();
-            Field connectionsField = PyProcess.class.getDeclaredField("connections");
-            connectionsField.setAccessible(true);
-            Object connections = connectionsField.get(process);
-            Field pyEnvField = PyProcess.class.getDeclaredField("pyEnv");
-            pyEnvField.setAccessible(true);
-            AtomicBoolean once = new AtomicBoolean();
-            // the exit of the process is restarted from another thread after the request's send
-            // failed and before the request restarts the process. The request still runs, so the
-            // exit is restarted as one during a request is, past the threshold too
-            Connection closed =
-                    new Connection(
-                            (PyEnv) pyEnvField.get(process), 900, -1, "127.0.0.1", null, null) {
-
-                        @Override
-                        boolean isConnected() {
-                            if (once.compareAndSet(false, true)) {
-                                try {
-                                    connectionsField.set(process, connections);
-                                    CompletableFuture.runAsync(() -> process.onProcessExit(id))
-                                            .get(30, TimeUnit.SECONDS);
-                                } catch (IllegalAccessException
-                                        | ExecutionException
-                                        | TimeoutException e) {
-                                    throw new AssertionError(e);
-                                } catch (InterruptedException e) {
-                                    Thread.currentThread().interrupt();
-                                    throw new AssertionError(e);
-                                }
-                            }
-                            return false;
-                        }
-
-                        @Override
-                        CompletableFuture<Output> send(Input input) {
-                            throw new IllegalStateException("Failed to send data to python.");
-                        }
-                    };
-            connectionsField.set(process, Collections.singletonList(closed));
-            Assert.assertEquals(predictor.predict(asyncEchoInput(0)).getCode(), 503);
-            waitFor("the restart", () -> replacedAndReady(process, first));
+            Field lockField = PyProcess.class.getDeclaredField("lifecycleLock");
+            lockField.setAccessible(true);
+            ReentrantLock lock = (ReentrantLock) lockField.get(process);
+            closeUnseen(process);
+            CompletableFuture<Output> refused;
+            // the exit restart takes the lock first, while the request whose send failed waits
+            // for it to restart the process. The request still runs, so the exit is restarted as
+            // one during a request is, past the threshold too
+            lock.lock();
+            try {
+                refused =
+                        CompletableFuture.supplyAsync(
+                                () -> {
+                                    try {
+                                        return predictor.predict(asyncEchoInput(0));
+                                    } catch (TranslateException e) {
+                                        throw new AssertionError(e);
+                                    }
+                                });
+                waitForThreadIn("restartFailedProcess");
+                process.onProcessExit(id);
+            } finally {
+                lock.unlock();
+            }
+            Assert.assertEquals(refused.get(30, TimeUnit.SECONDS).getCode(), 503);
             Assert.assertFalse(process.isModelUnrecoverable());
+            waitFor("the restart", () -> replacedAndReady(process, first));
             Assert.assertEquals(generatedText(predictor.predict(asyncEchoInput(0))), ECHOED);
             Assert.assertEquals(model.getProperty("failed"), "1");
         }
