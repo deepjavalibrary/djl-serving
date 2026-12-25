@@ -158,19 +158,28 @@ class PyPredictor<I, O> extends Predictor<I, O> {
 
     @SuppressWarnings("unchecked")
     private List<O> backendUnavailable(int size) {
+        List<O> ret = new ArrayList<>(size);
+        for (int i = 0; i < size; ++i) {
+            ret.add((O) backendStopped());
+        }
+        return ret;
+    }
+
+    /**
+     * Returns the response to a request that a stopped python process cannot run.
+     *
+     * @return a 503 response
+     */
+    static Output backendStopped() {
         byte[] json =
                 ("{\"code\":503,\"type\":\"TranslateException\",\"message\":\""
                                 + BACKEND_STOPPED
                                 + "\"}")
                         .getBytes(StandardCharsets.UTF_8);
-        List<O> ret = new ArrayList<>(size);
-        for (int i = 0; i < size; ++i) {
-            Output out = new Output(503, BACKEND_STOPPED);
-            out.addProperty("Content-Type", "application/json");
-            out.add(json);
-            ret.add((O) out);
-        }
-        return ret;
+        Output out = new Output(503, BACKEND_STOPPED);
+        out.addProperty("Content-Type", "application/json");
+        out.add(json);
+        return out;
     }
 
     /** {@inheritDoc} */

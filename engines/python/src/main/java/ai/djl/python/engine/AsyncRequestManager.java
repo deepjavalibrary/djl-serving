@@ -13,6 +13,7 @@
 package ai.djl.python.engine;
 
 import ai.djl.Model;
+import ai.djl.engine.EngineException;
 import ai.djl.metric.Dimension;
 import ai.djl.metric.Metrics;
 import ai.djl.modality.Input;
@@ -57,6 +58,9 @@ class AsyncRequestManager {
     }
 
     Output addInput(Input input) {
+        // as in PyProcess.predictStandard, the process that a failed send restarts is the one that
+        // last became ready
+        int id = process.getReadyId();
         String requestTrackingId = UUID.randomUUID().toString();
         input.addProperty(REQUEST_TRACKING_ID, requestTrackingId);
         String seed = String.valueOf(RandomUtils.nextInt());
@@ -67,7 +71,23 @@ class AsyncRequestManager {
                         + " {}",
                 request.getRequestId(),
                 requestTrackingId);
-        process.sendRequest(input);
+        try {
+            process.sendRequest(input);
+        } catch (EngineException e) {
+            if (process.isConnected()) {
+                activeRequests.remove(requestTrackingId);
+                throw e;
+            }
+            // the connection closed after this request found the process ready. The request
+            // restarts the process, as a failed request does in predictStandard, and the worker
+            // keeps running: its end would stop the process without counting the failure
+            process.restartFailedProcess(id);
+            // only after the restart, as predictStandard counts its request until then: an exit
+            // restart in between would find the process idle and, past the retry threshold, leave
+            // it stopped
+            activeRequests.remove(requestTrackingId);
+            return PyPredictor.backendStopped();
+        }
         return request.output;
     }
 
@@ -84,6 +104,15 @@ class AsyncRequestManager {
             return;
         }
         sendInferenceResponse(output);
+    }
+
+    /**
+     * Returns whether no request is waiting for its response.
+     *
+     * @return true if no request is in flight
+     */
+    boolean isIdle() {
+        return activeRequests.isEmpty();
     }
 
     void terminateInFlightRequests() {
