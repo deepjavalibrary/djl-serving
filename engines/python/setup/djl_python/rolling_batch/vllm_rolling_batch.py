@@ -10,12 +10,17 @@
 # or in the "LICENSE.txt" file accompanying this file. This file is distributed on an "AS IS"
 # BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, express or implied. See the License for
 # the specific language governing permissions and limitations under the License.
+import logging
+import os
+import threading
+import time
 from collections import OrderedDict
 
 from vllm import LLMEngine, SamplingParams
 from vllm.sampling_params import RequestOutputKind
 from vllm.utils import random_uuid
 from vllm.utils.counter import AtomicCounter
+from vllm.utils.system_utils import kill_process_tree
 
 from djl_python.request import Request
 from djl_python.rolling_batch.rolling_batch import RollingBatch, stop_on_any_exception, filter_unused_generation_params
@@ -26,6 +31,9 @@ from djl_python.properties_manager.vllm_rb_properties import VllmRbProperties
 from typing import List, Optional
 
 VLLM_GENERATION_PARAMS = set(SamplingParams().__struct_fields__)
+
+# How often the engine is checked
+ENGINE_HEALTH_CHECK_INTERVAL_SECONDS = 5
 
 
 class VLLMRollingBatch(RollingBatch):
@@ -71,6 +79,24 @@ class VLLMRollingBatch(RollingBatch):
                     self.get_tokenizer())
             except Exception as e:
                 raise TypeError("Error in reasoning parser creation.") from e
+        threading.Thread(target=self.watch_engine,
+                         name="vllm-engine-watch",
+                         daemon=True).start()
+
+    def is_engine_dead(self) -> bool:
+        # set by the client of an engine core that runs in its own process,
+        # once that process ends
+        resources = getattr(self.engine.engine_core, "resources", None)
+        return getattr(resources, "engine_dead", False) is True
+
+    def watch_engine(self):
+        # every request to a dead engine fails, while the process stays up and
+        # is reported healthy. Ending the process makes the model server
+        # restart it
+        while not self.is_engine_dead():
+            time.sleep(ENGINE_HEALTH_CHECK_INTERVAL_SECONDS)
+        logging.fatal("vLLM engine is dead, terminating process")
+        kill_process_tree(os.getpid())
 
     def get_tokenizer(self):
         return self.engine.get_tokenizer()

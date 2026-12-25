@@ -142,8 +142,23 @@ class RollingBatch implements Runnable {
                 output = process.predictStandard(batch, timeout, false);
             } catch (EngineException e) {
                 logger.warn("prediction failed.", e);
-                list.clear();
-                resetRollingBatch = true;
+                lock.lock();
+                try {
+                    // the python process failed, so no answer will come: end the requests now,
+                    // as a failed batch does below, rather than leave their clients waiting for
+                    // the chunk read timeout
+                    Output out = new Output(500, "Batch inference failed");
+                    BytesSupplier err = BytesSupplier.wrap(JsonUtils.GSON.toJson(out));
+                    for (Request req : list) {
+                        req.output.setCode(500);
+                        req.data.appendContent(err, true);
+                    }
+                    list.clear();
+                    resetRollingBatch = true;
+                    canAdd.signal();
+                } finally {
+                    lock.unlock();
+                }
                 continue;
             }
 
