@@ -27,6 +27,8 @@ from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.renderers.chat_utils import load_chat_template, ChatTemplateConfig
+from vllm.renderers.fingerprint import raw_chat_template
+from vllm.renderers.types import MultiModalRequestPolicy
 from vllm.entrypoints.pooling.embed.serving import ServingEmbedding
 from vllm.entrypoints.pooling.embed.protocol import EmbeddingCompletionRequest
 from vllm.utils.counter import AtomicCounter
@@ -158,32 +160,34 @@ class VLLMHandler(AdapterFormatterMixin):
         self.is_embedding = self.vllm_properties.task in ("text-embedding",
                                                           "feature-extraction")
 
+        self.vllm_engine.renderer.set_mm_request_policy(
+            MultiModalRequestPolicy(trust_request_mm_kwargs=self.
+                                    vllm_properties.trust_request_mm_kwargs))
         if self.is_embedding:
             self.embedding_service = ServingEmbedding(
                 self.vllm_engine,
                 self.model_registry,
                 request_logger=None,
-                chat_template_config=ChatTemplateConfig(
-                    trust_request_mm_kwargs=self.vllm_properties.
-                    trust_request_mm_kwargs),
             )
             self.normalize_embeddings = self.vllm_properties.normalize
             logger.info(
                 f"Embedding mode enabled (task={self.vllm_properties.task}, normalize={self.normalize_embeddings})"
             )
         else:
-            resolved_chat_template = load_chat_template(
-                self.vllm_properties.chat_template)
+            self.vllm_engine.renderer.set_chat_template_config(
+                ChatTemplateConfig(
+                    chat_template=load_chat_template(
+                        self.vllm_properties.chat_template),
+                    raw_chat_template=raw_chat_template(
+                        self.vllm_properties.chat_template),
+                    chat_template_content_format=self.vllm_properties.
+                    chat_template_content_format,
+                ))
 
             online_renderer = OnlineRenderer(
                 model_config=self.vllm_engine.model_config,
                 renderer=self.vllm_engine.renderer,
                 request_logger=None,
-                chat_template=resolved_chat_template,
-                chat_template_content_format=self.vllm_properties.
-                chat_template_content_format,
-                trust_request_mm_kwargs=self.vllm_properties.
-                trust_request_mm_kwargs,
                 enable_auto_tools=self.vllm_properties.enable_auto_tool_choice,
                 tool_parser=self.vllm_properties.tool_call_parser,
                 reasoning_parser=self.vllm_properties.reasoning_parser or "",
@@ -202,9 +206,6 @@ class VLLMHandler(AdapterFormatterMixin):
                 "assistant",
                 online_renderer=online_renderer,
                 request_logger=None,
-                chat_template=resolved_chat_template,
-                chat_template_content_format=self.vllm_properties.
-                chat_template_content_format,
                 enable_auto_tools=self.vllm_properties.enable_auto_tool_choice,
                 tool_parser=self.vllm_properties.tool_call_parser,
                 reasoning_parser=self.vllm_properties.reasoning_parser or "",

@@ -1,17 +1,30 @@
 --extra-index-url https://download.pytorch.org/whl/cu130
 torch==2.14.0
-torchvision==0.29.0
-transformers >= 5.16.1, < 5.21.0
+torchvision==0.29.2
+transformers >= 5.18.0, < 5.28.0
 huggingface-hub
 hf-transfer
 peft==0.21.3
 sentence-transformers==6.3.0
 optimum==2.3.0
 mpi4py==4.1.2
-compressed-tensors==0.17.0
-vllm==0.33.0
+compressed-tensors==0.20.1
+vllm==0.36.0
 autoawq==0.2.9
-lmcache == 0.5.6
+# lmcache's own dependencies; lmcache itself is installed --no-deps in lmi.Dockerfile
+aiofile
+aiofiles
+awscrt
+cufile-python
+cupy-cuda13x
+google-api-core
+google-cloud-bigtable
+grpcio-observability
+opentelemetry-exporter-prometheus
+redis
+setuptools-scm
+sortedcontainers
+pytest
 nixl == 1.5.0
 nixl-cu12 == 1.5.0
 nixl-cu13 == 1.5.0
