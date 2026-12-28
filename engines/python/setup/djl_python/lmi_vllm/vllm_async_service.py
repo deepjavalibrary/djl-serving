@@ -43,7 +43,7 @@ from djl_python.async_utils import handle_streaming_response, create_non_stream_
 from djl_python.custom_formatter_handling import CustomFormatterHandler, CustomFormatterError
 from djl_python.custom_handler_service import CustomHandlerService
 from djl_python.rolling_batch.rolling_batch_vllm_utils import create_lora_request, get_lora_request
-from djl_python.lmcache_utils import apply_lmcache_auto_config
+from djl_python.lmcache_utils import apply_lmcache_auto_config, to_mp_kv_transfer_config
 
 from djl_python.lmi_vllm.request_response_utils import (
     ProcessedRequest,
@@ -133,6 +133,10 @@ class VLLMHandler(AdapterFormatterMixin):
 
             # Update properties and recreate vLLM properties to include kv_transfer_config
             properties.update(updated_properties)
+            self.vllm_properties = VllmRbProperties(**properties)
+        mp_properties = to_mp_kv_transfer_config(properties)
+        if mp_properties is not properties:
+            properties.update(mp_properties)
             self.vllm_properties = VllmRbProperties(**properties)
 
         self.vllm_engine_args = self.vllm_properties.get_engine_args(
