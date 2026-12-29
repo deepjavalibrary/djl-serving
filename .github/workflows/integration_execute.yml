@@ -96,6 +96,11 @@ jobs:
           TEST_SERVING_VERSION: ${{ inputs.serving-version }}
           IMAGE_REPO: 185921645874.dkr.ecr.us-east-1.amazonaws.com/djl-ci-temp
         run: |
+          # A temp build pushes <serving version>-<container>-nightly, so test that tag.
+          if [ "$TEST_SERVING_VERSION" = temp ]; then
+            export TEST_SERVING_VERSION=$(awk -F'"' '/^serving = /{print $2}' ../../gradle/libs.versions.toml)
+            export IMAGE_TAG_SUFFIX=nightly
+          fi
           python -m pytest tests.py -k "${{ inputs.test }}"  -m "${{ inputs.mark }}"
       - name: Cleanup
         working-directory: tests/integration
