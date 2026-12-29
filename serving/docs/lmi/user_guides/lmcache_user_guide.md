@@ -48,7 +48,7 @@ With none of these, the cache is 5 GB of CPU memory.
 | `local_disk` (`file://<dir>`) and `max_local_disk_size` | Disk cache in `<dir>`, at most `max_local_disk_size` GB |
 | `extra_config.use_odirect` | Use O_DIRECT for the disk cache |
 | `remote_url: redis://<host>:<port>` | Redis cache |
-| `remote_url: s3://<bucket>` with `extra_config.s3_region` (and optionally `s3_num_io_threads`) | S3 cache. Credentials come from the standard AWS chain (for example the SageMaker execution role) |
+| `remote_url: s3://<bucket>` with `extra_config.s3_region` (and optionally `s3_num_io_threads`) | S3 cache at the bucket's regional endpoint (`amazonaws.com.cn` in China regions). For a VPC or custom endpoint, use `s3://<bucket>.<endpoint host>`. Key prefixes (`s3://<bucket>/<prefix>`) are not supported. Credentials come from the standard AWS chain (for example the SageMaker execution role) |
 | `remote_url: fs://<dir>` | Cache on a shared file system, for example a mounted FSx or EFS volume |
 | `save_unfull_chunk`, `save_decode_cache` | Whether partial chunks and decode-phase KV are saved |
 | `mp_host`, `mp_port` | Where the local LMCache server listens (default `127.0.0.1` and a free port). Setting `mp_port` gives every replica the same port, so set it only with one replica per instance |
@@ -56,7 +56,8 @@ With none of these, the cache is 5 GB of CPU memory.
 
 `remote_serde`, `blocking_timeout_secs`, `lmcache_instance_id`, `py_enable_gc`,
 `extra_config.save_chunk_meta` and `extra_config.s3_endpoint_url` are accepted and ignored, because
-the LMCache server handles serialization, timeouts and endpoints itself. Other LMCache settings, such
+the LMCache server handles serialization and timeouts itself, and LMCache never read
+`s3_endpoint_url` (the S3 endpoint comes from `remote_url`). Other LMCache settings, such
 as the `pd_*`, `nixl_*`, `gds_*` and P2P settings, are rejected at startup with an error that names
 them.
 

@@ -368,10 +368,6 @@ class TestLMCacheUtils(unittest.TestCase):
         mock_dir_size.assert_called_once_with("/local/models/my-model")
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 class TestMPConnectorTranslation(unittest.TestCase):
     """LMCacheConnectorV1 configs become LMCacheMPConnector with server autostart (vLLM >= 0.34)."""
 
@@ -489,6 +485,28 @@ class TestMPConnectorTranslation(unittest.TestCase):
                 "s3_num_io_threads": 4
             }])
 
+    def test_s3_endpoint_forms(self):
+        """A bare bucket gets the partition's endpoint; a full host is used as is, as lmcache 0.5.6 did."""
+        cases = {
+            ("s3://bucket", "us-west-2"):
+            "bucket.s3.us-west-2.amazonaws.com",
+            ("s3://bucket/", "cn-north-1"):
+            "bucket.s3.cn-north-1.amazonaws.com.cn",
+            ("s3://bucket.vpce-1a2b.s3.us-east-1.vpce.amazonaws.com", "us-east-1"):
+            "bucket.vpce-1a2b.s3.us-east-1.vpce.amazonaws.com",
+        }
+        for (url, region), endpoint in cases.items():
+            self._yaml(f"remote_url: '{url}'\n"
+                       f"extra_config: {{'s3_region': '{region}'}}\n")
+            self.assertEqual(
+                self._adapters(self._translate())[0]["s3_endpoint"], endpoint)
+
+    def test_s3_key_prefix_fails(self):
+        self._yaml("remote_url: 's3://bucket/prefix'\n"
+                   "extra_config: {'s3_region': 'us-east-1'}\n")
+        with self.assertRaisesRegex(ValueError, "key prefix"):
+            self._translate()
+
     def test_s3_without_region_fails(self):
         self._yaml("remote_url: 's3://bucket'\n")
         with self.assertRaisesRegex(ValueError, "s3_region"):
@@ -590,3 +608,7 @@ class TestMPConnectorTranslation(unittest.TestCase):
                     s.bind(("127.0.0.1", port))
             seen.add(zmq)
         self.assertGreater(len(seen), 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
