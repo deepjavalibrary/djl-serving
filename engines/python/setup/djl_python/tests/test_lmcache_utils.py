@@ -397,12 +397,16 @@ class TestMPConnectorTranslation(unittest.TestCase):
 
     def _server_args(self, result):
         import shlex
-        extra = json.loads(result["kv_transfer_config"])["kv_connector_extra_config"]
+        extra = json.loads(
+            result["kv_transfer_config"])["kv_connector_extra_config"]
         return shlex.split(extra["lmcache.mp.autostart.server_args"])
 
     def _adapters(self, result):
         args = self._server_args(result)
-        return [json.loads(args[i + 1]) for i, a in enumerate(args) if a == "--l2-adapter"]
+        return [
+            json.loads(args[i + 1]) for i, a in enumerate(args)
+            if a == "--l2-adapter"
+        ]
 
     def _yaml(self, text):
         f = tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False)
@@ -412,8 +416,15 @@ class TestMPConnectorTranslation(unittest.TestCase):
         os.environ["LMCACHE_CONFIG_FILE"] = f.name
 
     def test_other_connectors_pass_through(self):
-        for raw in (None, json.dumps({"kv_connector": "NixlConnector", "kv_role": "kv_both"}),
-                    json.dumps({"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both"})):
+        for raw in (None,
+                    json.dumps({
+                        "kv_connector": "NixlConnector",
+                        "kv_role": "kv_both"
+                    }),
+                    json.dumps({
+                        "kv_connector": "LMCacheMPConnector",
+                        "kv_role": "kv_both"
+                    })):
             props = {"kv_transfer_config": raw} if raw else {"model_id": "m"}
             self.assertIs(self._translate(props), props)
 
@@ -434,35 +445,50 @@ class TestMPConnectorTranslation(unittest.TestCase):
         self.assertEqual(self._adapters(result), [])
 
     def test_cpu_yaml(self):
-        self._yaml("chunk_size: 256\nlocal_cpu: true\nmax_local_cpu_size: 12.5\n")
+        self._yaml(
+            "chunk_size: 256\nlocal_cpu: true\nmax_local_cpu_size: 12.5\n")
         args = self._server_args(self._translate())
         self.assertEqual(args[args.index("--chunk-size") + 1], "256")
         self.assertEqual(args[args.index("--l1-size-gb") + 1], "12.5")
 
     def test_local_disk_maps_to_bounded_fs_native(self):
-        self._yaml("local_disk: 'file:///tmp/lmcache/'\nmax_local_disk_size: 66.0\n"
-                   "extra_config: {'use_odirect': True}\n")
-        self.assertEqual(self._adapters(self._translate()), [{
-            "type": "fs_native", "base_path": "/tmp/lmcache/", "use_odirect": True,
-            "max_capacity_gb": 66.0
-        }])
+        self._yaml(
+            "local_disk: 'file:///tmp/lmcache/'\nmax_local_disk_size: 66.0\n"
+            "extra_config: {'use_odirect': True}\n")
+        self.assertEqual(self._adapters(self._translate()),
+                         [{
+                             "type": "fs_native",
+                             "base_path": "/tmp/lmcache/",
+                             "use_odirect": True,
+                             "max_capacity_gb": 66.0
+                         }])
 
     def test_redis_remote(self):
-        self._yaml("local_cpu: False\nsave_unfull_chunk: False\n"
-                   "remote_url: 'redis://localhost:6379'\nremote_serde: 'naive'\n")
+        self._yaml(
+            "local_cpu: False\nsave_unfull_chunk: False\n"
+            "remote_url: 'redis://localhost:6379'\nremote_serde: 'naive'\n")
         result = self._translate()
-        self.assertEqual(self._adapters(result), [{"type": "resp", "host": "localhost", "port": 6379}])
-        extra = json.loads(result["kv_transfer_config"])["kv_connector_extra_config"]
+        self.assertEqual(self._adapters(result), [{
+            "type": "resp",
+            "host": "localhost",
+            "port": 6379
+        }])
+        extra = json.loads(
+            result["kv_transfer_config"])["kv_connector_extra_config"]
         self.assertIs(extra["lmcache.mp.save_unfull_chunk"], False)
 
     def test_s3_remote_uses_virtual_hosted_endpoint(self):
-        self._yaml("remote_url: 's3://djl-llm-cache'\nblocking_timeout_secs: 10\nextra_config:\n"
-                   "  s3_region: 'us-east-1'\n  s3_endpoint_url: 'https://s3.amazonaws.com'\n"
-                   "  s3_num_io_threads: 4\n  save_chunk_meta: False\n")
-        self.assertEqual(self._adapters(self._translate()), [{
-            "type": "s3", "s3_endpoint": "djl-llm-cache.s3.us-east-1.amazonaws.com",
-            "s3_region": "us-east-1", "s3_num_io_threads": 4
-        }])
+        self._yaml(
+            "remote_url: 's3://djl-llm-cache'\nblocking_timeout_secs: 10\nextra_config:\n"
+            "  s3_region: 'us-east-1'\n  s3_endpoint_url: 'https://s3.amazonaws.com'\n"
+            "  s3_num_io_threads: 4\n  save_chunk_meta: False\n")
+        self.assertEqual(self._adapters(
+            self._translate()), [{
+                "type": "s3",
+                "s3_endpoint": "djl-llm-cache.s3.us-east-1.amazonaws.com",
+                "s3_region": "us-east-1",
+                "s3_num_io_threads": 4
+            }])
 
     def test_s3_without_region_fails(self):
         self._yaml("remote_url: 's3://bucket'\n")
@@ -470,8 +496,11 @@ class TestMPConnectorTranslation(unittest.TestCase):
             self._translate()
 
     def test_recognized_unmapped_settings_fail_instead_of_being_dropped(self):
-        self._yaml("chunk_size: 256\npd_role: sender\nextra_config: {'nixl_buffer': 1}\n")
-        with self.assertRaisesRegex(ValueError, r"pd_role.*extra_config.nixl_buffer"):
+        self._yaml(
+            "chunk_size: 256\npd_role: sender\nextra_config: {'nixl_buffer': 1}\n"
+        )
+        with self.assertRaisesRegex(ValueError,
+                                    r"pd_role.*extra_config.nixl_buffer"):
             self._translate()
 
     def test_settings_lmcache_never_recognized_stay_ignored(self):
@@ -481,13 +510,18 @@ class TestMPConnectorTranslation(unittest.TestCase):
         self.assertEqual(self._adapters(result), [])
 
     def test_fs_remote_hugepages_and_decode_cache(self):
-        self._yaml("remote_url: 'fs:///mnt/kv'\nlocal_cpu_use_hugepages: true\n"
-                   "save_decode_cache: true\n")
+        self._yaml(
+            "remote_url: 'fs:///mnt/kv'\nlocal_cpu_use_hugepages: true\n"
+            "save_decode_cache: true\n")
         result = self._translate()
-        self.assertEqual(self._adapters(result),
-                         [{"type": "fs_native", "base_path": "/mnt/kv", "use_odirect": False}])
+        self.assertEqual(self._adapters(result), [{
+            "type": "fs_native",
+            "base_path": "/mnt/kv",
+            "use_odirect": False
+        }])
         self.assertIn("--l1-use-hugepages", self._server_args(result))
-        extra = json.loads(result["kv_transfer_config"])["kv_connector_extra_config"]
+        extra = json.loads(
+            result["kv_transfer_config"])["kv_connector_extra_config"]
         self.assertIs(extra["lmcache.mp.save_decode_cache"], True)
 
     def test_file_remote_url_is_rejected(self):
@@ -504,7 +538,9 @@ class TestMPConnectorTranslation(unittest.TestCase):
         self.assertEqual(args[args.index("--l1-size-gb") + 1], "20.0")
         self.assertIn("--l1-use-lazy", args)
         self.assertEqual(self._adapters(result), [{
-            "type": "fs_native", "base_path": "/tmp/lmcache/", "use_odirect": True,
+            "type": "fs_native",
+            "base_path": "/tmp/lmcache/",
+            "use_odirect": True,
             "max_capacity_gb": 100.0
         }])
 
@@ -516,11 +552,18 @@ class TestMPConnectorTranslation(unittest.TestCase):
 
     def test_user_extra_config_wins_and_mp_port_setting(self):
         os.environ["LMCACHE_MP_PORT"] = "6000"
-        raw = json.dumps({"kv_connector": "LMCacheConnectorV1", "kv_role": "kv_both",
-                          "kv_connector_extra_config": {"lmcache.mp.lazy_offload": True,
-                                                        "lmcache.mp.host": "tcp://localhost"}})
-        extra = json.loads(self._translate({"kv_transfer_config": raw})["kv_transfer_config"])[
-            "kv_connector_extra_config"]
+        raw = json.dumps({
+            "kv_connector": "LMCacheConnectorV1",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "lmcache.mp.lazy_offload": True,
+                "lmcache.mp.host": "tcp://localhost"
+            }
+        })
+        extra = json.loads(
+            self._translate(
+                {"kv_transfer_config":
+                 raw})["kv_transfer_config"])["kv_connector_extra_config"]
         self.assertEqual(extra["lmcache.mp.port"], 6000)
         self.assertIs(extra["lmcache.mp.lazy_offload"], True)
         self.assertEqual(extra["lmcache.mp.host"], "tcp://localhost")
@@ -534,7 +577,9 @@ class TestMPConnectorTranslation(unittest.TestCase):
         ports = []
         for visible in ("0,1", "2,3", ""):
             os.environ["CUDA_VISIBLE_DEVICES"] = visible
-            extra = json.loads(self._translate()["kv_transfer_config"])["kv_connector_extra_config"]
+            extra = json.loads(
+                self._translate()
+                ["kv_transfer_config"])["kv_connector_extra_config"]
             ports.append(extra["lmcache.mp.port"])
         self.assertEqual(ports, [5555, 5557, 5555])
 
@@ -545,6 +590,7 @@ class TestMPConnectorTranslation(unittest.TestCase):
             result = self._translate()
             args = self._server_args(result)
             http = int(args[args.index("--http-port") + 1])
-            zmq = json.loads(result["kv_transfer_config"])["kv_connector_extra_config"]["lmcache.mp.port"]
+            zmq = json.loads(result["kv_transfer_config"]
+                             )["kv_connector_extra_config"]["lmcache.mp.port"]
             self.assertNotEqual(http, 8080)
             self.assertEqual(http, zmq + 1000)

@@ -23,8 +23,11 @@ NEW = """    specs = getattr(group, "kv_cache_specs", None)
 
 version = importlib.metadata.version("lmcache")
 if version != EXPECTED_VERSION:
-    sys.exit(f"patch_lmcache.py targets lmcache {EXPECTED_VERSION}, found {version}")
-path = importlib.util.find_spec("lmcache.integration.vllm.kv_cache_groups").origin
+    sys.exit(
+        f"patch_lmcache.py targets lmcache {EXPECTED_VERSION}, found {version}"
+    )
+path = importlib.util.find_spec(
+    "lmcache.integration.vllm.kv_cache_groups").origin
 source = open(path).read()
 if source.count(OLD) != 1:
     sys.exit(f"patch_lmcache.py: expected code not found in {path}")

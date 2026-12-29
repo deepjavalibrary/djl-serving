@@ -379,54 +379,126 @@ MP_HTTP_PORT_OFFSET = 1000
 # Every key lmcache 0.5.6 (the last in-process adapter) recognized. It warned about and ignored
 # any other key, so those are still ignored; a recognized key with no MP mapping is an error.
 _LMCACHE_056_KEYS = frozenset({
-    'app_id', 'audit_actual_remote_url', 'blend_check_layers', 'blend_min_tokens',
-    'blend_recompute_ratios', 'blend_special_str', 'blend_thresholds',
-    'blocking_timeout_secs', 'cache_policy', 'chunk_size',
+    'app_id',
+    'audit_actual_remote_url',
+    'blend_check_layers',
+    'blend_min_tokens',
+    'blend_recompute_ratios',
+    'blend_special_str',
+    'blend_thresholds',
+    'blocking_timeout_secs',
+    'cache_policy',
+    'chunk_size',
     'chunk_statistics_auto_exit_target_unique_chunks',
     'chunk_statistics_auto_exit_timeout_hours',
-    'chunk_statistics_auto_start_statistics', 'chunk_statistics_strategy',
-    'controller_pull_url', 'controller_reply_url', 'enable_async_loading',
-    'enable_blending', 'enable_chunk_statistics', 'enable_controller',
-    'enable_hidden_state_cache', 'enable_kv_events',
-    'enable_lazy_memory_allocator', 'enable_p2p', 'enable_pd',
-    'enable_scheduler_bypass_lookup', 'external_lookup_client', 'extra_config',
-    'gds_backend', 'gds_buffer_size', 'gds_path', 'gds_path_sharding',
-    'hidden_state_layers', 'hidden_states_retrieve_mode', 'hit_miss_ratio',
-    'internal_api_server_enabled', 'internal_api_server_host',
-    'internal_api_server_include_index_list', 'internal_api_server_port_start',
-    'internal_api_server_socket_path_prefix', 'lazy_memory_expand_trigger_ratio',
-    'lazy_memory_initial_ratio', 'lazy_memory_safe_size', 'lazy_memory_step_ratio',
-    'lmcache_instance_id', 'lmcache_worker_heartbeat_delay_time',
-    'lmcache_worker_heartbeat_time', 'lmcache_worker_ids', 'lmcache_worker_ports',
-    'local_cpu', 'local_cpu_use_hugepages', 'local_disk',
-    'local_disk_path_sharding', 'lookup_server_worker_ids', 'lookup_timeout_ms',
-    'maru_path', 'maru_pool_size', 'max_hidden_state_cpu_size',
-    'max_local_cpu_size', 'max_local_disk_size', 'min_retrieve_tokens', 'mp_host',
-    'mp_port', 'nixl_backends', 'nixl_buffer_device', 'nixl_buffer_size',
-    'numa_mode', 'p2p_host', 'p2p_init_ports', 'p2p_lookup_ports',
-    'pd_allocation_timeout_sec', 'pd_backend_mode', 'pd_bidirectional',
-    'pd_buffer_device', 'pd_buffer_size', 'pd_condition_poll_interval_sec',
-    'pd_max_prefill_len', 'pd_peer_alloc_port', 'pd_peer_host',
-    'pd_peer_init_port', 'pd_peer_query_port', 'pd_proxy_host', 'pd_proxy_port',
-    'pd_role', 'pd_shutdown_timeout_sec', 'pd_skip_proxy_notification',
-    'pin_check_interval_sec', 'pin_timeout_sec', 'pre_caching_hash_algorithm',
-    'priority_limit', 'py_enable_gc', 'remote_config_url', 'remote_serde',
-    'remote_storage_plugins', 'remote_url', 'reserve_local_cpu_size',
-    'retrieve_locations', 'run_script_api_enabled', 'runtime_plugin_locations',
-    'save_decode_cache', 'save_unfull_chunk', 'script_allowed_imports',
-    'storage_plugins', 'store_location', 'transfer_channel', 'use_gds',
-    'use_gpu_connector_v3', 'use_layerwise',
+    'chunk_statistics_auto_start_statistics',
+    'chunk_statistics_strategy',
+    'controller_pull_url',
+    'controller_reply_url',
+    'enable_async_loading',
+    'enable_blending',
+    'enable_chunk_statistics',
+    'enable_controller',
+    'enable_hidden_state_cache',
+    'enable_kv_events',
+    'enable_lazy_memory_allocator',
+    'enable_p2p',
+    'enable_pd',
+    'enable_scheduler_bypass_lookup',
+    'external_lookup_client',
+    'extra_config',
+    'gds_backend',
+    'gds_buffer_size',
+    'gds_path',
+    'gds_path_sharding',
+    'hidden_state_layers',
+    'hidden_states_retrieve_mode',
+    'hit_miss_ratio',
+    'internal_api_server_enabled',
+    'internal_api_server_host',
+    'internal_api_server_include_index_list',
+    'internal_api_server_port_start',
+    'internal_api_server_socket_path_prefix',
+    'lazy_memory_expand_trigger_ratio',
+    'lazy_memory_initial_ratio',
+    'lazy_memory_safe_size',
+    'lazy_memory_step_ratio',
+    'lmcache_instance_id',
+    'lmcache_worker_heartbeat_delay_time',
+    'lmcache_worker_heartbeat_time',
+    'lmcache_worker_ids',
+    'lmcache_worker_ports',
+    'local_cpu',
+    'local_cpu_use_hugepages',
+    'local_disk',
+    'local_disk_path_sharding',
+    'lookup_server_worker_ids',
+    'lookup_timeout_ms',
+    'maru_path',
+    'maru_pool_size',
+    'max_hidden_state_cpu_size',
+    'max_local_cpu_size',
+    'max_local_disk_size',
+    'min_retrieve_tokens',
+    'mp_host',
+    'mp_port',
+    'nixl_backends',
+    'nixl_buffer_device',
+    'nixl_buffer_size',
+    'numa_mode',
+    'p2p_host',
+    'p2p_init_ports',
+    'p2p_lookup_ports',
+    'pd_allocation_timeout_sec',
+    'pd_backend_mode',
+    'pd_bidirectional',
+    'pd_buffer_device',
+    'pd_buffer_size',
+    'pd_condition_poll_interval_sec',
+    'pd_max_prefill_len',
+    'pd_peer_alloc_port',
+    'pd_peer_host',
+    'pd_peer_init_port',
+    'pd_peer_query_port',
+    'pd_proxy_host',
+    'pd_proxy_port',
+    'pd_role',
+    'pd_shutdown_timeout_sec',
+    'pd_skip_proxy_notification',
+    'pin_check_interval_sec',
+    'pin_timeout_sec',
+    'pre_caching_hash_algorithm',
+    'priority_limit',
+    'py_enable_gc',
+    'remote_config_url',
+    'remote_serde',
+    'remote_storage_plugins',
+    'remote_url',
+    'reserve_local_cpu_size',
+    'retrieve_locations',
+    'run_script_api_enabled',
+    'runtime_plugin_locations',
+    'save_decode_cache',
+    'save_unfull_chunk',
+    'script_allowed_imports',
+    'storage_plugins',
+    'store_location',
+    'transfer_channel',
+    'use_gds',
+    'use_gpu_connector_v3',
+    'use_layerwise',
 })
 _MAPPED_LMCACHE_KEYS = {
     "chunk_size", "local_cpu", "max_local_cpu_size", "local_cpu_use_hugepages",
     "enable_lazy_memory_allocator", "local_disk", "max_local_disk_size",
-    "remote_url", "save_unfull_chunk", "save_decode_cache", "mp_host", "mp_port",
-    "cache_policy", "extra_config"
+    "remote_url", "save_unfull_chunk", "save_decode_cache", "mp_host",
+    "mp_port", "cache_policy", "extra_config"
 }
 # Recognized settings with no MP server equivalent that do not change what is cached: the MP
 # server owns serialization, remote timeouts and process identity.
 _IGNORED_LMCACHE_KEYS = {
-    "remote_serde", "blocking_timeout_secs", "lmcache_instance_id", "py_enable_gc"
+    "remote_serde", "blocking_timeout_secs", "lmcache_instance_id",
+    "py_enable_gc"
 }
 _MAPPED_EXTRA_KEYS = {"use_odirect", "s3_region", "s3_num_io_threads"}
 _IGNORED_EXTRA_KEYS = {"save_chunk_meta", "s3_endpoint_url"}
@@ -495,19 +567,20 @@ def build_mp_server_args(settings: Dict) -> list:
     extra = settings.get("extra_config") or {}
     unrecognized = sorted(set(settings) - _LMCACHE_056_KEYS)
     if unrecognized:
-        logger.warning(f"Ignoring unrecognized LMCache settings: {unrecognized}")
-    unsupported = sorted(
-        (set(settings) & _LMCACHE_056_KEYS) - _MAPPED_LMCACHE_KEYS -
-        _IGNORED_LMCACHE_KEYS)
+        logger.warning(
+            f"Ignoring unrecognized LMCache settings: {unrecognized}")
+    unsupported = sorted((set(settings) & _LMCACHE_056_KEYS) -
+                         _MAPPED_LMCACHE_KEYS - _IGNORED_LMCACHE_KEYS)
     unsupported += sorted(f"extra_config.{k}" for k in set(extra) -
                           _MAPPED_EXTRA_KEYS - _IGNORED_EXTRA_KEYS)
     if unsupported:
         raise ValueError(
             f"LMCache settings not supported with {MP_CONNECTOR}: {unsupported}"
         )
-    ignored = sorted((set(settings) & _IGNORED_LMCACHE_KEYS)
-                     | {f"extra_config.{k}"
-                        for k in set(extra) & _IGNORED_EXTRA_KEYS})
+    ignored = sorted(
+        (set(settings) & _IGNORED_LMCACHE_KEYS)
+        | {f"extra_config.{k}"
+           for k in set(extra) & _IGNORED_EXTRA_KEYS})
     if ignored:
         logger.warning(
             f"Ignoring LMCache settings the {MP_CONNECTOR} server does not use: {ignored}"
