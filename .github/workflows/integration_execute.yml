@@ -24,6 +24,10 @@ on:
         description: 'The released version of DJL Serving. Can be "nightly", "temp", or a release version like "0.35.0"'
         required: false
         default: 'temp'
+      image-repo:
+        description: 'The repository to fetch images from'
+        required: false
+        default: '185921645874.dkr.ecr.us-east-1.amazonaws.com/djl-ci-temp'
 
 permissions:
   id-token: write
@@ -80,10 +84,6 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::185921645874:role/github-actions-djl-serving
           aws-region: us-east-1
-      - name: Login for temp
-        if: ${{ inputs.serving-version == 'temp' }}
-        run: |
-          aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin 185921645874.dkr.ecr.us-east-1.amazonaws.com/djl-ci-temp
       - name: Install awscurl
         working-directory: tests/integration
         run: |
@@ -94,8 +94,12 @@ jobs:
         working-directory: tests/integration
         env:
           TEST_SERVING_VERSION: ${{ inputs.serving-version }}
-          IMAGE_REPO: 185921645874.dkr.ecr.us-east-1.amazonaws.com/djl-ci-temp
+          IMAGE_REPO: ${{ inputs.image-repo }}
         run: |
+          ECR_REGION=$(echo "$IMAGE_REPO" | awk -F. '{print $4}')
+          if [[ -n "$ECR_REGION" ]]; then
+            aws ecr get-login-password --region $ECR_REGION | docker login --username AWS --password-stdin "$IMAGE_REPO"
+          fi
           # A temp build pushes <serving version>-<container>-nightly, so test that tag.
           if [ "$TEST_SERVING_VERSION" = temp ]; then
             export TEST_SERVING_VERSION=$(awk -F'"' '/^serving = /{print $2}' ../../gradle/libs.versions.toml)
