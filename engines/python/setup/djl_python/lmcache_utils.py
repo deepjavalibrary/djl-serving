@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import yaml
 from pathlib import Path
@@ -371,10 +372,6 @@ def apply_lmcache_auto_config(model_path: str,
 
 MP_CONNECTOR = "LMCacheMPConnector"
 LEGACY_CONNECTOR = "LMCacheConnectorV1"
-DEFAULT_MP_PORT = 5555
-# The MP server also serves HTTP, by default on 8080, which is DJL Serving's own port. Keep it in a
-# separate range so the two ports of every replica stay distinct at any tensor-parallel degree.
-MP_HTTP_PORT_OFFSET = 1000
 
 # Every key lmcache 0.5.6 (the last in-process adapter) recognized. It warned about and ignored
 # any other key, so those are still ignored; a recognized key with no MP mapping is an error.
@@ -630,15 +627,14 @@ def build_mp_server_args(settings: Dict) -> list:
     return args
 
 
-def _replica_mp_port() -> int:
+def _free_port(host: str) -> int:
     """
-    LMI runs one model replica per group of GPUs, and each replica's TP worker 0 starts its own
-    lmcache server, which can only reach the GPUs its replica sees. Offset the port by the replica's
-    first visible GPU so replicas on one host do not attach to each other's servers.
+    A port the OS reports free on host. Fixed ports collide: under host networking 127.0.0.1 is the
+    host's loopback, and each model replica on a host starts its own lmcache server.
     """
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-    ids = [int(x) for x in visible.split(",") if x.strip().isdigit()]
-    return DEFAULT_MP_PORT + (min(ids) if ids else 0)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
 
 
 def to_mp_kv_transfer_config(properties: Dict[str, str]) -> Dict[str, str]:
@@ -657,13 +653,17 @@ def to_mp_kv_transfer_config(properties: Dict[str, str]) -> Dict[str, str]:
         return properties
 
     settings = _load_lmcache_settings()
-    port = int(settings.get("mp_port", _replica_mp_port()))
+    bind_host = str(settings.get("mp_host", "127.0.0.1")).split("://")[-1]
+    port = int(settings["mp_port"]) if "mp_port" in settings else _free_port(
+        bind_host)
+    # The MP server also serves HTTP, by default on 8080, which is DJL Serving's own port.
+    http_port = _free_port(bind_host)
+    while http_port == port:
+        http_port = _free_port(bind_host)
     server_args = build_mp_server_args(settings) + [
-        "--http-port", str(port + MP_HTTP_PORT_OFFSET)
+        "--http-port", str(http_port)
     ]
-    host = str(settings.get("mp_host", "127.0.0.1"))
-    if "://" not in host:
-        host = f"tcp://{host}"
+    host = f"tcp://{bind_host}"
     generated = {
         "lmcache.mp.autostart": True,
         "lmcache.mp.host": host,

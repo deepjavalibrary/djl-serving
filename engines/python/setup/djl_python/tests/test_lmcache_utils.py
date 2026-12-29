@@ -435,7 +435,6 @@ class TestMPConnectorTranslation(unittest.TestCase):
         extra = kv["kv_connector_extra_config"]
         self.assertIs(extra["lmcache.mp.autostart"], True)
         self.assertEqual(extra["lmcache.mp.host"], "tcp://127.0.0.1")
-        self.assertEqual(extra["lmcache.mp.port"], 5555)
 
     def test_defaults_give_5gb_l1_and_no_l2(self):
         result = self._translate()
@@ -573,24 +572,21 @@ class TestMPConnectorTranslation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cache_policy 'LFU'"):
             self._translate()
 
-    def test_each_replica_gets_its_own_server_port(self):
-        ports = []
-        for visible in ("0,1", "2,3", ""):
-            os.environ["CUDA_VISIBLE_DEVICES"] = visible
-            extra = json.loads(
-                self._translate()
-                ["kv_transfer_config"])["kv_connector_extra_config"]
-            ports.append(extra["lmcache.mp.port"])
-        self.assertEqual(ports, [5555, 5557, 5555])
-
-    def test_http_port_never_8080_and_distinct_from_zmq(self):
-        # The MP server's HTTP listener defaults to 8080, DJL Serving's port.
-        for visible in ("0", "1", "0,1", "2,3", "7"):
-            os.environ["CUDA_VISIBLE_DEVICES"] = visible
+    def test_server_ports_are_free_distinct_and_not_8080(self):
+        # Fixed ports collide under host networking and between replicas on one host; the MP
+        # server's HTTP listener would otherwise default to 8080, DJL Serving's port.
+        import socket
+        seen = set()
+        for _ in range(3):
             result = self._translate()
             args = self._server_args(result)
             http = int(args[args.index("--http-port") + 1])
             zmq = json.loads(result["kv_transfer_config"]
                              )["kv_connector_extra_config"]["lmcache.mp.port"]
-            self.assertNotEqual(http, 8080)
-            self.assertEqual(http, zmq + 1000)
+            self.assertNotEqual(http, zmq)
+            self.assertNotIn(8080, (http, zmq))
+            for port in (http, zmq):
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", port))
+            seen.add(zmq)
+        self.assertGreater(len(seen), 1)

@@ -10,10 +10,10 @@ recomputing it. The cache can live in CPU memory, on local disk, in Redis or in 
 vLLM 0.34 and later no longer work with LMCache's in-process connector. LMI therefore serves an
 `LMCacheConnectorV1` configuration through vLLM's `LMCacheMPConnector`: before the engine starts, LMI
 rewrites the connector and turns your LMCache settings into arguments for a local LMCache server.
-Each model replica's first tensor-parallel worker starts its own server on `127.0.0.1`, at port
-5555 plus the index of the replica's first GPU (5555 for GPUs 0-1 and 5557 for GPUs 2-3 at
-tensor-parallel degree 2), plus an HTTP endpoint 1000 ports higher, and the replica's other
-workers wait for it. Both listen on loopback only. Your existing configuration keeps working; the container log shows the translated server
+Each model replica's first tensor-parallel worker starts its own server, and the replica's other
+workers wait for it. The server listens on `127.0.0.1`, on two ports the operating system reports
+free at startup (one for the cache protocol, one for its HTTP endpoint), so it does not collide with
+other replicas or, under host networking, with other services on the host. Your existing configuration keeps working; the container log shows the translated server
 arguments on a line starting with `Using LMCacheMPConnector`.
 
 A `kv_transfer_config` that already names `LMCacheMPConnector` is passed to vLLM unchanged.
@@ -51,7 +51,7 @@ With none of these, the cache is 5 GB of CPU memory.
 | `remote_url: s3://<bucket>` with `extra_config.s3_region` (and optionally `s3_num_io_threads`) | S3 cache. Credentials come from the standard AWS chain (for example the SageMaker execution role) |
 | `remote_url: fs://<dir>` | Cache on a shared file system, for example a mounted FSx or EFS volume |
 | `save_unfull_chunk`, `save_decode_cache` | Whether partial chunks and decode-phase KV are saved |
-| `mp_host`, `mp_port` | Where the local LMCache server listens. Setting `mp_port` gives every replica the same port, so set it only with one replica per instance |
+| `mp_host`, `mp_port` | Where the local LMCache server listens (default `127.0.0.1` and a free port). Setting `mp_port` gives every replica the same port, so set it only with one replica per instance |
 | `cache_policy` | Only `LRU` (the default) is supported |
 
 `remote_serde`, `blocking_timeout_secs`, `lmcache_instance_id`, `py_enable_gc`,
