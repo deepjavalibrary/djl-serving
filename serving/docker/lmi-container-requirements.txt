@@ -24,6 +24,8 @@ opentelemetry-exporter-prometheus
 redis
 setuptools-scm
 sortedcontainers
+# lmcache's S3 L2 adapter imports boto3 to resolve IAM-role credentials
+boto3
 pytest
 nixl == 1.5.0
 nixl-cu12 == 1.5.0
