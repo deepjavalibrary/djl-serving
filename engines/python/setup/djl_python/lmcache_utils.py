@@ -533,6 +533,22 @@ def _fs_adapter(base_path: str, extra: Dict, max_gb=None) -> Dict:
     return adapter
 
 
+def _s3_endpoint(remote_url: str, region: str) -> str:
+    """Return the virtual-hosted S3 endpoint for `s3://<bucket>` or `s3://<bucket>.<host>`."""
+    target = remote_url[len("s3://"):].rstrip("/")
+    if not target or "/" in target:
+        raise ValueError(
+            f"LMCache remote_url {remote_url!r} is not supported with {MP_CONNECTOR}: "
+            "use s3://<bucket> or s3://<bucket>.<endpoint host>, without a key prefix"
+        )
+    if "." in target:
+        # lmcache 0.5.6 used everything after s3:// as the endpoint host
+        return target
+    suffix = "amazonaws.com.cn" if region.startswith(
+        "cn-") else "amazonaws.com"
+    return f"{target}.s3.{region}.{suffix}"
+
+
 def _l2_adapter_for_remote(remote_url: str, extra: Dict) -> Dict:
     if remote_url.startswith("fs://"):
         return _fs_adapter(remote_url[len("fs://"):], extra)
@@ -545,10 +561,9 @@ def _l2_adapter_for_remote(remote_url: str, extra: Dict) -> Dict:
         if not region:
             raise ValueError(
                 "LMCache remote_url s3:// needs extra_config.s3_region")
-        bucket = remote_url[len("s3://"):].strip("/")
         adapter = {
             "type": "s3",
-            "s3_endpoint": f"{bucket}.s3.{region}.amazonaws.com",
+            "s3_endpoint": _s3_endpoint(remote_url, region),
             "s3_region": region,
         }
         if "s3_num_io_threads" in extra:
@@ -582,6 +597,10 @@ def build_mp_server_args(settings: Dict) -> list:
         logger.warning(
             f"Ignoring LMCache settings the {MP_CONNECTOR} server does not use: {ignored}"
         )
+    if "s3_endpoint_url" in extra:
+        logger.warning(
+            "extra_config.s3_endpoint_url is not used; to reach a custom or VPC "
+            "endpoint, set remote_url to s3://<bucket>.<endpoint host>")
 
     args = []
     if "chunk_size" in settings:

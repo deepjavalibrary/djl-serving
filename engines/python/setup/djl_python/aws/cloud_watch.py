@@ -26,7 +26,7 @@ class CloudWatch:
             self.client = False
 
     def post(self, key: str):
-        if self.client is None:
+        if not self.client:
             logging.info(f"{key} ...")
         else:
             try:
