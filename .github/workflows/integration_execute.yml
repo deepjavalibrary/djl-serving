@@ -94,6 +94,7 @@ jobs:
         working-directory: tests/integration
         env:
           TEST_SERVING_VERSION: ${{ inputs.serving-version }}
+          IMAGE_REPO: 185921645874.dkr.ecr.us-east-1.amazonaws.com/djl-ci-temp
         run: |
           python -m pytest tests.py -k "${{ inputs.test }}"  -m "${{ inputs.mark }}"
       - name: Cleanup
