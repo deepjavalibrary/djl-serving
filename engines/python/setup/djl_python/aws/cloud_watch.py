@@ -21,6 +21,9 @@ class CloudWatch:
             self.client = boto3.client("cloudwatch")
         except ImportError:
             self.client = False
+        except Exception as e:
+            logging.info(f"CloudWatch session metrics disabled: {e}")
+            self.client = False
 
     def post(self, key: str):
         if self.client is None:

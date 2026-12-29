@@ -15,7 +15,9 @@ import json
 import logging
 import os
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import yaml
 from pathlib import Path
@@ -366,3 +368,317 @@ def apply_lmcache_auto_config(model_path: str,
             f"and provide a manual LMCache configuration.")
 
     return updated_properties
+
+
+MP_CONNECTOR = "LMCacheMPConnector"
+LEGACY_CONNECTOR = "LMCacheConnectorV1"
+
+# Every key lmcache 0.5.6 (the last in-process adapter) recognized. It warned about and ignored
+# any other key, so those are still ignored; a recognized key with no MP mapping is an error.
+_LMCACHE_056_KEYS = frozenset({
+    'app_id',
+    'audit_actual_remote_url',
+    'blend_check_layers',
+    'blend_min_tokens',
+    'blend_recompute_ratios',
+    'blend_special_str',
+    'blend_thresholds',
+    'blocking_timeout_secs',
+    'cache_policy',
+    'chunk_size',
+    'chunk_statistics_auto_exit_target_unique_chunks',
+    'chunk_statistics_auto_exit_timeout_hours',
+    'chunk_statistics_auto_start_statistics',
+    'chunk_statistics_strategy',
+    'controller_pull_url',
+    'controller_reply_url',
+    'enable_async_loading',
+    'enable_blending',
+    'enable_chunk_statistics',
+    'enable_controller',
+    'enable_hidden_state_cache',
+    'enable_kv_events',
+    'enable_lazy_memory_allocator',
+    'enable_p2p',
+    'enable_pd',
+    'enable_scheduler_bypass_lookup',
+    'external_lookup_client',
+    'extra_config',
+    'gds_backend',
+    'gds_buffer_size',
+    'gds_path',
+    'gds_path_sharding',
+    'hidden_state_layers',
+    'hidden_states_retrieve_mode',
+    'hit_miss_ratio',
+    'internal_api_server_enabled',
+    'internal_api_server_host',
+    'internal_api_server_include_index_list',
+    'internal_api_server_port_start',
+    'internal_api_server_socket_path_prefix',
+    'lazy_memory_expand_trigger_ratio',
+    'lazy_memory_initial_ratio',
+    'lazy_memory_safe_size',
+    'lazy_memory_step_ratio',
+    'lmcache_instance_id',
+    'lmcache_worker_heartbeat_delay_time',
+    'lmcache_worker_heartbeat_time',
+    'lmcache_worker_ids',
+    'lmcache_worker_ports',
+    'local_cpu',
+    'local_cpu_use_hugepages',
+    'local_disk',
+    'local_disk_path_sharding',
+    'lookup_server_worker_ids',
+    'lookup_timeout_ms',
+    'maru_path',
+    'maru_pool_size',
+    'max_hidden_state_cpu_size',
+    'max_local_cpu_size',
+    'max_local_disk_size',
+    'min_retrieve_tokens',
+    'mp_host',
+    'mp_port',
+    'nixl_backends',
+    'nixl_buffer_device',
+    'nixl_buffer_size',
+    'numa_mode',
+    'p2p_host',
+    'p2p_init_ports',
+    'p2p_lookup_ports',
+    'pd_allocation_timeout_sec',
+    'pd_backend_mode',
+    'pd_bidirectional',
+    'pd_buffer_device',
+    'pd_buffer_size',
+    'pd_condition_poll_interval_sec',
+    'pd_max_prefill_len',
+    'pd_peer_alloc_port',
+    'pd_peer_host',
+    'pd_peer_init_port',
+    'pd_peer_query_port',
+    'pd_proxy_host',
+    'pd_proxy_port',
+    'pd_role',
+    'pd_shutdown_timeout_sec',
+    'pd_skip_proxy_notification',
+    'pin_check_interval_sec',
+    'pin_timeout_sec',
+    'pre_caching_hash_algorithm',
+    'priority_limit',
+    'py_enable_gc',
+    'remote_config_url',
+    'remote_serde',
+    'remote_storage_plugins',
+    'remote_url',
+    'reserve_local_cpu_size',
+    'retrieve_locations',
+    'run_script_api_enabled',
+    'runtime_plugin_locations',
+    'save_decode_cache',
+    'save_unfull_chunk',
+    'script_allowed_imports',
+    'storage_plugins',
+    'store_location',
+    'transfer_channel',
+    'use_gds',
+    'use_gpu_connector_v3',
+    'use_layerwise',
+})
+_MAPPED_LMCACHE_KEYS = {
+    "chunk_size", "local_cpu", "max_local_cpu_size", "local_cpu_use_hugepages",
+    "enable_lazy_memory_allocator", "local_disk", "max_local_disk_size",
+    "remote_url", "save_unfull_chunk", "save_decode_cache", "mp_host",
+    "mp_port", "cache_policy", "extra_config"
+}
+# Recognized settings with no MP server equivalent that do not change what is cached: the MP
+# server owns serialization, remote timeouts and process identity.
+_IGNORED_LMCACHE_KEYS = {
+    "remote_serde", "blocking_timeout_secs", "lmcache_instance_id",
+    "py_enable_gc"
+}
+_MAPPED_EXTRA_KEYS = {"use_odirect", "s3_region", "s3_num_io_threads"}
+_IGNORED_EXTRA_KEYS = {"save_chunk_meta", "s3_endpoint_url"}
+
+
+def _parse_bool(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _load_lmcache_settings() -> Dict:
+    """Return in-process lmcache settings from LMCACHE_CONFIG_FILE, else from LMCACHE_* env vars."""
+    config_file = os.environ.get("LMCACHE_CONFIG_FILE")
+    if config_file:
+        with open(config_file) as f:
+            return yaml.safe_load(f) or {}
+    settings = {}
+    for key in _LMCACHE_056_KEYS:
+        value = os.environ.get(f"LMCACHE_{key.upper()}")
+        if value is None:
+            continue
+        settings[key] = json.loads(value) if key == "extra_config" else value
+    return settings
+
+
+def _fs_adapter(base_path: str, extra: Dict, max_gb=None) -> Dict:
+    adapter = {
+        "type": "fs_native",
+        "base_path": base_path,
+        "use_odirect": _parse_bool(extra.get("use_odirect", False)),
+    }
+    if max_gb is not None:
+        adapter["max_capacity_gb"] = float(max_gb)
+    return adapter
+
+
+def _l2_adapter_for_remote(remote_url: str, extra: Dict) -> Dict:
+    if remote_url.startswith("fs://"):
+        return _fs_adapter(remote_url[len("fs://"):], extra)
+    if remote_url.startswith("redis://"):
+        host_port = remote_url[len("redis://"):].rstrip("/")
+        host, _, port = host_port.partition(":")
+        return {"type": "resp", "host": host, "port": int(port or 6379)}
+    if remote_url.startswith("s3://"):
+        region = extra.get("s3_region")
+        if not region:
+            raise ValueError(
+                "LMCache remote_url s3:// needs extra_config.s3_region")
+        bucket = remote_url[len("s3://"):].strip("/")
+        adapter = {
+            "type": "s3",
+            "s3_endpoint": f"{bucket}.s3.{region}.amazonaws.com",
+            "s3_region": region,
+        }
+        if "s3_num_io_threads" in extra:
+            adapter["s3_num_io_threads"] = int(extra["s3_num_io_threads"])
+        return adapter
+    raise ValueError(
+        f"LMCache remote_url {remote_url!r} is not supported; use redis://, s3:// or fs://"
+    )
+
+
+def build_mp_server_args(settings: Dict) -> list:
+    """Translate in-process lmcache settings into lmcache MP server arguments."""
+    extra = settings.get("extra_config") or {}
+    unrecognized = sorted(set(settings) - _LMCACHE_056_KEYS)
+    if unrecognized:
+        logger.warning(
+            f"Ignoring unrecognized LMCache settings: {unrecognized}")
+    unsupported = sorted((set(settings) & _LMCACHE_056_KEYS) -
+                         _MAPPED_LMCACHE_KEYS - _IGNORED_LMCACHE_KEYS)
+    unsupported += sorted(f"extra_config.{k}" for k in set(extra) -
+                          _MAPPED_EXTRA_KEYS - _IGNORED_EXTRA_KEYS)
+    if unsupported:
+        raise ValueError(
+            f"LMCache settings not supported with {MP_CONNECTOR}: {unsupported}"
+        )
+    ignored = sorted(
+        (set(settings) & _IGNORED_LMCACHE_KEYS)
+        | {f"extra_config.{k}"
+           for k in set(extra) & _IGNORED_EXTRA_KEYS})
+    if ignored:
+        logger.warning(
+            f"Ignoring LMCache settings the {MP_CONNECTOR} server does not use: {ignored}"
+        )
+
+    args = []
+    if "chunk_size" in settings:
+        args += ["--chunk-size", str(int(settings["chunk_size"]))]
+    if not _parse_bool(settings.get("local_cpu", True)):
+        logger.info(
+            f"local_cpu=false: {MP_CONNECTOR} always keeps a CPU (L1) tier, sized by max_local_cpu_size"
+        )
+    args += [
+        "--l1-size-gb",
+        str(float(settings.get("max_local_cpu_size", 5.0)))
+    ]
+    policy = str(settings.get("cache_policy", "LRU")).upper()
+    if policy != "LRU":
+        raise ValueError(
+            f"LMCache cache_policy {policy!r} is not supported with {MP_CONNECTOR}; use LRU"
+        )
+    args += ["--eviction-policy", "LRU"]
+    if _parse_bool(settings.get("local_cpu_use_hugepages", False)):
+        args.append("--l1-use-hugepages")
+    if "enable_lazy_memory_allocator" in settings:
+        lazy = _parse_bool(settings["enable_lazy_memory_allocator"])
+        args.append("--l1-use-lazy" if lazy else "--no-l1-use-lazy")
+    local_disk = settings.get("local_disk")
+    if local_disk:
+        if not str(local_disk).startswith("file://"):
+            raise ValueError(
+                f"LMCache local_disk must be a file:// URL, got {local_disk!r}"
+            )
+        args += [
+            "--l2-adapter",
+            json.dumps(
+                _fs_adapter(
+                    str(local_disk)[len("file://"):], extra,
+                    settings.get("max_local_disk_size")))
+        ]
+    remote_url = settings.get("remote_url")
+    if remote_url:
+        args += [
+            "--l2-adapter",
+            json.dumps(_l2_adapter_for_remote(str(remote_url), extra))
+        ]
+    return args
+
+
+def _free_port(host: str) -> int:
+    """
+    A port the OS reports free on host. Fixed ports collide: under host networking 127.0.0.1 is the
+    host's loopback, and each model replica on a host starts its own lmcache server.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return s.getsockname()[1]
+
+
+def to_mp_kv_transfer_config(properties: Dict[str, str]) -> Dict[str, str]:
+    """
+    Rewrite an LMCacheConnectorV1 kv_transfer_config to LMCacheMPConnector with server autostart.
+
+    vLLM >= 0.34 no longer works with lmcache's in-process adapter. The lmcache settings the
+    in-process adapter read (LMCACHE_CONFIG_FILE or LMCACHE_* env vars) become arguments of a local
+    lmcache MP server, which TP worker 0 starts. Any other kv_transfer_config is returned unchanged.
+    """
+    raw = properties.get("kv_transfer_config")
+    if not raw:
+        return properties
+    kv_config = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    if kv_config.get("kv_connector") != LEGACY_CONNECTOR:
+        return properties
+
+    settings = _load_lmcache_settings()
+    bind_host = str(settings.get("mp_host", "127.0.0.1")).split("://")[-1]
+    port = int(settings["mp_port"]) if "mp_port" in settings else _free_port(
+        bind_host)
+    # The MP server also serves HTTP, by default on 8080, which is DJL Serving's own port.
+    http_port = _free_port(bind_host)
+    while http_port == port:
+        http_port = _free_port(bind_host)
+    server_args = build_mp_server_args(settings) + [
+        "--http-port", str(http_port)
+    ]
+    host = f"tcp://{bind_host}"
+    generated = {
+        "lmcache.mp.autostart": True,
+        "lmcache.mp.host": host,
+        "lmcache.mp.port": port,
+        "lmcache.mp.autostart.server_args": shlex.join(server_args),
+    }
+    for key in ("save_unfull_chunk", "save_decode_cache"):
+        if key in settings:
+            generated[f"lmcache.mp.{key}"] = _parse_bool(settings[key])
+    generated.update(kv_config.get("kv_connector_extra_config") or {})
+    kv_config["kv_connector"] = MP_CONNECTOR
+    kv_config["kv_connector_extra_config"] = generated
+    logger.info(
+        f"Using {MP_CONNECTOR} (lmcache MP server on {host}:{port}) for {LEGACY_CONNECTOR}: "
+        f"{generated['lmcache.mp.autostart.server_args']}")
+    updated = dict(properties)
+    updated["kv_transfer_config"] = json.dumps(kv_config)
+    return updated

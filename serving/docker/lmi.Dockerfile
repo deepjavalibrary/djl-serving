@@ -91,8 +91,12 @@ RUN scripts/patch_oss_dlc.sh python \
 
 COPY lmi-container-requirements.txt ./requirements.txt
 RUN pip3 install --upgrade pip setuptools
+# lmcache caps opentelemetry-api<=1.40.0 but vLLM 0.36.0 needs >=1.45.1; its other
+# dependencies are in requirements.txt. 0.5.8 is vLLM 0.36.0's pin for LMCacheMPConnector.
 RUN pip3 install -r requirements.txt \
-    && pip3 install ${djl_converter_wheel} --no-deps
+    && pip3 install ${djl_converter_wheel} --no-deps \
+    && pip3 install lmcache==0.5.8 --no-deps \
+    && python3 scripts/patch_lmcache.py
 
 COPY distribution[s]/ ./
 RUN mv *.deb djl-serving_all.deb || true
