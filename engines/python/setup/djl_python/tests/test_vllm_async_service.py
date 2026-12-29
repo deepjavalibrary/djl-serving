@@ -80,19 +80,21 @@ def _initialize(properties):
     return handler, mocks
 
 
+def _mm_policy(mocks):
+    """The policy initialize() set on the engine's renderer."""
+    engine = mocks["AsyncLLMEngine"].from_engine_args.return_value
+    return engine.renderer.set_mm_request_policy.call_args.args[0]
+
+
 class TestInitialize(unittest.TestCase):
 
     def test_online_renderer_rejects_request_mm_kwargs_by_default(self):
         _, mocks = _initialize({})
-
-        kwargs = mocks["OnlineRenderer"].call_args.kwargs
-        self.assertIs(False, kwargs["trust_request_mm_kwargs"])
+        self.assertIs(False, _mm_policy(mocks).trust_request_mm_kwargs)
 
     def test_online_renderer_trusts_request_mm_kwargs_when_configured(self):
         _, mocks = _initialize({"trust_request_mm_kwargs": "true"})
-
-        kwargs = mocks["OnlineRenderer"].call_args.kwargs
-        self.assertIs(True, kwargs["trust_request_mm_kwargs"])
+        self.assertIs(True, _mm_policy(mocks).trust_request_mm_kwargs)
 
     def test_embedding_service_follows_the_same_property(self):
         for value in (False, True):
@@ -102,10 +104,8 @@ class TestInitialize(unittest.TestCase):
                 "trust_request_mm_kwargs":
                 str(value).lower()
             })
-
-            config = mocks["ServingEmbedding"].call_args.kwargs[
-                "chat_template_config"]
-            self.assertIs(value, config.trust_request_mm_kwargs)
+            mocks["ServingEmbedding"].assert_called_once()
+            self.assertIs(value, _mm_policy(mocks).trust_request_mm_kwargs)
 
 
 class TestRejectedRequest(unittest.TestCase):
