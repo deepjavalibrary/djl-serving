@@ -10,6 +10,7 @@
 # or in the "LICENSE.txt" file accompanying this file. This file is distributed on an "AS IS"
 # BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, express or implied. See the License for
 # the specific language governing permissions and limitations under the License.
+import os
 import logging
 from collections import OrderedDict
 from typing import Any, Optional
@@ -293,3 +294,14 @@ def maybe_serialize_tool_calls(request):
                     break
 
             request.messages[i]["tool_calls"] = validated_tool_calls
+
+
+def release_default_omp_num_threads() -> None:
+    """Unset the launcher's OMP_NUM_THREADS=1 so vLLM sizes its own threads.
+
+    vLLM gives each worker a share of the CPUs to load weights and one thread to
+    serve, but only when OMP_NUM_THREADS is unset. A value the user set is kept.
+    """
+    if os.environ.get("LMI_OMP_NUM_THREADS_UNSET"
+                      ) == "true" and os.environ.get("OMP_NUM_THREADS") == "1":
+        os.environ.pop("OMP_NUM_THREADS")

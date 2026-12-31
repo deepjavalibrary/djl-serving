@@ -136,9 +136,9 @@ You may also need to consider `OMP_NUM_THREAD` when setting number workers. `OMP
 to `1`, you can unset `OMP_NUM_THREAD` by setting `NO_OMP_NUM_THREADS=true`. If `OMP_NUM_THREAD` is unset,
 the `maxWorkers` will be default to 2 (larger `maxWorkers` with non 1 `OMP_NUM_THREAD` can cause thread
 contention, and reduce throughput).
-The LMI container sets `NO_OMP_NUM_THREADS=true`, so `OMP_NUM_THREADS` is unset and vLLM chooses thread
-counts itself: one share of the CPUs per worker while weights load, then one thread for serving. Setting
-`OMP_NUM_THREADS` explicitly also fixes the serving thread count.
+In the LMI container, vLLM models unset the default `OMP_NUM_THREADS=1` so vLLM chooses thread counts itself:
+one share of the CPUs per worker while weights load, then one thread for serving. Other handlers keep
+`OMP_NUM_THREADS=1`. If you set `OMP_NUM_THREADS`, vLLM uses your value for loading and serving.
 
 Set minimum workers and maximum workers for your model:
 

@@ -21,7 +21,7 @@ from djl_python.request import Request
 from djl_python.rolling_batch.rolling_batch import RollingBatch, stop_on_any_exception, filter_unused_generation_params
 from djl_python.rolling_batch.rolling_batch_vllm_utils import (
     update_request_cache_with_output, create_lora_request, get_lora_request,
-    get_prompt_inputs)
+    get_prompt_inputs, release_default_omp_num_threads)
 from djl_python.properties_manager.vllm_rb_properties import VllmRbProperties
 from typing import List, Optional
 
@@ -47,6 +47,7 @@ class VLLMRollingBatch(RollingBatch):
         self.vllm_configs = VllmRbProperties(**properties)
         super().__init__(self.vllm_configs)
         args = self.vllm_configs.get_engine_args()
+        release_default_omp_num_threads()
         self.engine = LLMEngine.from_engine_args(args)
         self.request_cache = OrderedDict()
         self.lora_id_counter = AtomicCounter(0)
