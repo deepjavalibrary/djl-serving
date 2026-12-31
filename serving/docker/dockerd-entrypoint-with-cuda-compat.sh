@@ -42,6 +42,11 @@ if [[ -n "$SM_NEO_EXECUTION_CONTEXT" ]]; then
   exit $?
 fi
 
+# djl-serving's launcher sets OMP_NUM_THREADS=1 when it is unset. Record whether the user set it, so
+# vLLM can choose its own thread counts unless the user did.
+if [[ -z "${OMP_NUM_THREADS+x}" ]]; then
+  export LMI_OMP_NUM_THREADS_UNSET=true
+fi
 # Convert select SM/TGI Environment Variables to LMI Equivalents
 translateTGIToLMI "HF_MODEL_QUANTIZE" "OPTION_QUANTIZE"
 translateTGIToLMI "HF_MODEL_TRUST_REMOTE_CODE" "OPTION_TRUST_REMOTE_CODE"

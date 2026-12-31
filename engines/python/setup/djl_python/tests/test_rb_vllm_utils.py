@@ -1,3 +1,4 @@
+import os
 import sys
 import unittest
 from dataclasses import dataclass
@@ -959,6 +960,27 @@ class TestByteFallbackSplitCharacters(unittest.TestCase):
         flat = [t for group in seq.top_tokens for t in group]
         self.assertEqual(["\ufffd单"], [t.text for t in flat])
         self.assertEqual(-0.5, flat[0].log_prob)
+
+
+class TestReleaseDefaultOmpNumThreads(unittest.TestCase):
+    """vLLM sizes its own threads only when OMP_NUM_THREADS is unset; a user's value must survive."""
+
+    def _release(self, env):
+        from djl_python.rolling_batch.rolling_batch_vllm_utils import release_default_omp_num_threads
+        with mock.patch.dict(os.environ, env, clear=True):
+            release_default_omp_num_threads()
+            return os.environ.get("OMP_NUM_THREADS")
+
+    def test_launcher_default_is_removed(self):
+        self.assertIsNone(
+            self._release({
+                "OMP_NUM_THREADS": "1",
+                "LMI_OMP_NUM_THREADS_UNSET": "true"
+            }))
+
+    def test_user_value_is_kept(self):
+        self.assertEqual(self._release({"OMP_NUM_THREADS": "1"}), "1")
+        self.assertEqual(self._release({"OMP_NUM_THREADS": "8"}), "8")
 
 
 if __name__ == '__main__':

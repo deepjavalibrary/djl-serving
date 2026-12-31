@@ -42,7 +42,7 @@ from djl_python.encode_decode import decode
 from djl_python.async_utils import handle_streaming_response, create_non_stream_output, create_stream_chunk_output, _extract_lora_adapter
 from djl_python.custom_formatter_handling import CustomFormatterHandler, CustomFormatterError
 from djl_python.custom_handler_service import CustomHandlerService
-from djl_python.rolling_batch.rolling_batch_vllm_utils import create_lora_request, get_lora_request
+from djl_python.rolling_batch.rolling_batch_vllm_utils import create_lora_request, get_lora_request, release_default_omp_num_threads
 from djl_python.lmcache_utils import apply_lmcache_auto_config, to_mp_kv_transfer_config
 
 from djl_python.lmi_vllm.request_response_utils import (
@@ -141,6 +141,7 @@ class VLLMHandler(AdapterFormatterMixin):
 
         self.vllm_engine_args = self.vllm_properties.get_engine_args(
             async_engine=True)
+        release_default_omp_num_threads()
         self.vllm_engine = AsyncLLMEngine.from_engine_args(
             self.vllm_engine_args)
         self.tokenizer = self.vllm_engine.get_tokenizer()
