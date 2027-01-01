@@ -104,6 +104,15 @@ async def handle(
         inputs: Input
 ) -> Optional[Union[Output, AsyncGenerator[Output, None]]]:
     if inputs.is_empty():
+        die_in_init = inputs.get_property("die_in_init")
+        if die_in_init and os.path.exists(die_in_init):
+            # initialization kills the process while the test holds this file,
+            # and only once if the file says so
+            with open(die_in_init) as f:
+                once = f.read().strip() == "once"
+            if once:
+                os.remove(die_in_init)
+            os._exit(9)
         close_output = inputs.get_property("close_output")
         if close_output and os.path.exists(close_output):
             # initialization ends the output of the process a second before it

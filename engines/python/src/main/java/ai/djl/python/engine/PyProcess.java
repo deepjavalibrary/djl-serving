@@ -64,7 +64,8 @@ class PyProcess {
     private int workerId;
     private String[] hosts;
 
-    private Process process;
+    // read outside lifecycleLock by restartFailedProcess, for the exit code
+    private volatile Process process; // NOPMD
     private String pid;
     private List<Connection> connections;
     private CountDownLatch latch;
@@ -178,10 +179,53 @@ class PyProcess {
         }
     }
 
+    /**
+     * Restarts the python process of an async mode worker whose connection closed, as {@link
+     * #onProcessExit} does when the process exits.
+     *
+     * <p>Runs on the connection's event loop, which must not wait: a start holds {@code
+     * lifecycleLock} while it waits for this event loop to close the connection of a process that
+     * died during its model load. The restart runs on the restart pool instead.
+     *
+     * <p>As in {@link #predictStandard}, the process restarted is the one that last became ready:
+     * the start of a process that dies during its model load handles that failure itself, and a
+     * stop moves {@code restartCount} past the process whose connection it closes, so unloading a
+     * model neither counts a failure nor starts a new process. The close of a connection while the
+     * connections are open belongs to a process already replaced, and is left alone too.
+     *
+     * <p>The process is no longer ready from the close on, so the requests that arrive before the
+     * restart stops it are refused as by a stopped process. A request whose send meets the closed
+     * connection is refused the same way by {@link AsyncRequestManager#addInput}, which restarts
+     * the process as {@link #predictStandard} does after a failed request. Whichever of the two
+     * comes second finds the process stopped and does nothing.
+     */
     void restartPythonWorkerAsyncMode() {
-        logger.error("Restarting python worker");
-        stopPythonProcess(true);
-        restartFuture = CompletableFuture.runAsync(this::startPythonProcess);
+        // readyId is set after the connections open, so these are the connections of process id
+        // or of a later one
+        int id = readyId;
+        if (isConnected()) {
+            return;
+        }
+        setStarted(false, id);
+        RESTARTS.execute(() -> restartFailedProcess(id, true));
+    }
+
+    /**
+     * Returns whether every connection to the python process is open.
+     *
+     * @return true if every connection is open
+     */
+    boolean isConnected() {
+        return connections.stream().allMatch(Connection::isConnected);
+    }
+
+    /**
+     * Returns the {@code restartCount} of the process that last became ready.
+     *
+     * @return the id of the process that last became ready
+     */
+    int getReadyId() {
+        return readyId;
     }
 
     Output predict(Input inputs, int timeout, boolean initialLoad) throws TranslateException {
@@ -282,6 +326,9 @@ class PyProcess {
     }
 
     private boolean restartFailedProcess(int id, boolean exited) {
+        // without the lock: the exit of a process can be reaped up to a second after its output
+        // ends, and a start or stop waits for the lock meanwhile
+        Integer code = exited && id == restartCount.get() ? exitCode(process) : null;
         try {
             // restartCount only grows, so a stopped process stays stopped
             while (id == restartCount.get()) {
@@ -291,12 +338,21 @@ class PyProcess {
                             return false;
                         }
                         // before the stop, which ends a request that waits for the process
-                        boolean idle = requests.get() == 0;
+                        boolean idle = isIdle();
                         if (exited) {
-                            logger.warn(
-                                    "Python process {} exited unexpectedly with code {}",
-                                    pid,
-                                    exitCode(process));
+                            if (code == null) {
+                                // the process still ran a second after its output or its
+                                // connection ended; the stop below ends it
+                                logger.warn(
+                                        "Python process {} stopped responding: its output or its"
+                                                + " connection ended",
+                                        pid);
+                            } else {
+                                logger.warn(
+                                        "Python process {} exited unexpectedly with code {}",
+                                        pid,
+                                        code);
+                            }
                         }
                         stopPythonProcess(true);
                         if (exited && idle && isRetryExhausted()) {
@@ -385,6 +441,11 @@ class PyProcess {
         }
     }
 
+    private boolean isIdle() {
+        // async mode requests do not run through predictStandard
+        return requests.get() == 0 && (asyncRequestManager == null || asyncRequestManager.isIdle());
+    }
+
     private boolean isRetryExhausted() {
         // the same threshold ModelInfo uses to mark the model as failed
         int def = Integer.parseInt(Utils.getenv("SERVING_RETRY_THRESHOLD", "0"));
@@ -404,13 +465,15 @@ class PyProcess {
      * although outside rolling-batch mode the model server's worker that ran the request then
      * terminates, which stops the new process. This covers a crash while the worker is idle, which
      * would otherwise leave the worker failing every request while {@code /ping} reports healthy.
-     * Async mode restarts through the connection's error callback, and MPI mode through {@link
-     * #hasProcessExitedAbruptly()}, so both are left to those paths.
+     * In async mode, where requests do not run through {@link #predictStandard}, the close of a
+     * connection restarts the process the same way, through {@link
+     * #restartPythonWorkerAsyncMode()}, in MPI mode too. Outside async mode, MPI mode restarts
+     * through {@link #hasProcessExitedAbruptly()}, so it is left to that path.
      *
      * <p>Once the failures exceed the model's {@code retry_threshold}, a process that exits while
-     * no request runs is left stopped and unrecoverable, as one whose starts keep failing is, so
-     * its worker terminates on the next request. An exit while a request runs is restarted, as a
-     * crash during a request is.
+     * no request runs, async mode requests included, is left stopped and unrecoverable, as one
+     * whose starts keep failing is, so its worker terminates on the next request. An exit while a
+     * request runs is restarted, as a crash during a request is.
      *
      * @param id the {@code restartCount} the process was started with
      */
@@ -421,23 +484,30 @@ class PyProcess {
     }
 
     /**
-     * Returns whether {@link #onProcessExit} restarts the process, which it does outside of MPI and
-     * async mode.
+     * Returns whether {@link #onProcessExit} restarts the process, which it does outside of MPI
+     * mode.
      */
     private boolean restartsOnExit() {
-        return !pyEnv.isMpiMode() && !pyEnv.isAsyncMode();
+        return !pyEnv.isMpiMode();
     }
 
-    static String exitCode(Process process) {
+    /**
+     * Returns the exit code of the process, waiting up to a second for its exit.
+     *
+     * @param process the process, or {@code null}
+     * @return the exit code, or {@code null} if the process still runs, there is none, or the
+     *     caller is interrupted
+     */
+    static Integer exitCode(Process process) {
         try {
             // the output of a process ends just before its exit is reaped
             if (process != null && process.waitFor(1, TimeUnit.SECONDS)) {
-                return String.valueOf(process.exitValue());
+                return process.exitValue();
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        return "unknown";
+        return null;
     }
 
     private void monitorRestart() {
